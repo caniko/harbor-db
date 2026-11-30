@@ -2,6 +2,7 @@
 pub mod baseline;
 pub mod candidate;
 pub mod catalog;
+pub mod ephemeral;
 pub mod evidence;
 pub mod executor;
 pub mod host;
