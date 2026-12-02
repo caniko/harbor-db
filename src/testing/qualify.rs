@@ -63,6 +63,10 @@ pub struct QualifyConfig {
     /// with `version <= baseline_head` from `migrations_dir` (if `baseline_path`
     /// is provided) or is marked `not_applicable` with an explicit rule/reason.
     pub baseline_migrations_dir: Option<PathBuf>,
+    /// Optional bootstrap SQL run as superuser on each database after extensions
+    /// and before migrations (e.g. `ALTER DEFAULT PRIVILEGES` policy mirroring
+    /// `postgresql-setup.service`).
+    pub bootstrap_sql_path: Option<PathBuf>,
     /// Optional deterministic seed SQL executed on `upgrade_db` after baseline
     /// migrations and before candidate delta migrations.
     pub seed_sql_path: Option<PathBuf>,
@@ -99,6 +103,7 @@ impl Default for QualifyConfig {
             migrations_dir: PathBuf::from("migrations"),
             baseline_path: None,
             baseline_migrations_dir: None,
+            bootstrap_sql_path: None,
             seed_sql_path: None,
             post_upgrade_verify_sql_path: None,
             extensions: Vec::new(),
@@ -290,11 +295,13 @@ pub fn qualify_postgres(config: &QualifyConfig) -> Result<QualifyReport, Qualify
     // 2. Fresh install check (`fresh_db`).
     let fresh_db = "qualify_fresh";
     prepare_database(
+        config.pg_bin_dir.as_deref(),
         &cluster,
         fresh_db,
         &config.owner_role,
         &config.app_role,
         &config.extensions,
+        config.bootstrap_sql_path.as_deref(),
     )?;
     let fresh_findings = apply_migration_files(
         config.pg_bin_dir.as_deref(),
@@ -531,11 +538,13 @@ fn setup_roles(
 }
 
 fn prepare_database(
+    pg_bin_dir: Option<&Path>,
     cluster: &EphemeralCluster,
     db: &str,
     owner_role: &str,
     app_role: &str,
     extensions: &[String],
+    bootstrap_sql_path: Option<&Path>,
 ) -> Result<(), QualifyError> {
     cluster.exec_sql(
         "postgres",
@@ -550,6 +559,15 @@ fn prepare_database(
     )?;
     for ext in extensions {
         cluster.exec_sql(db, &format!(r#"CREATE EXTENSION IF NOT EXISTS "{ext}""#))?;
+    }
+    if let Some(bootstrap) = bootstrap_sql_path {
+        run_sql_file_as_role(pg_bin_dir, cluster, db, "postgres", bootstrap).map_err(|stderr| {
+            QualifyError::Cluster(EphemeralClusterError::CommandFailed {
+                command: format!("bootstrap {}", bootstrap.display()),
+                status: Some(1),
+                stderr,
+            })
+        })?;
     }
     Ok(())
 }
@@ -696,11 +714,13 @@ fn run_upgrade_rehearsal(
     };
 
     prepare_database(
+        config.pg_bin_dir.as_deref(),
         cluster,
         upgrade_db,
         &config.owner_role,
         &config.app_role,
         &config.extensions,
+        config.bootstrap_sql_path.as_deref(),
     )?;
 
     let mut findings = apply_migration_files(

@@ -119,6 +119,8 @@ enum Action {
         #[arg(long)]
         baseline_migrations_dir: Option<PathBuf>,
         #[arg(long)]
+        bootstrap_sql: Option<PathBuf>,
+        #[arg(long)]
         seed_sql: Option<PathBuf>,
         #[arg(long)]
         post_upgrade_verify_sql: Option<PathBuf>,
@@ -297,6 +299,7 @@ fn run() -> supervisor::Result<ExitCode> {
             migrations_dir,
             baseline,
             baseline_migrations_dir,
+            bootstrap_sql,
             seed_sql,
             post_upgrade_verify_sql,
             pg_bin_dir,
@@ -313,6 +316,7 @@ fn run() -> supervisor::Result<ExitCode> {
                 migrations_dir,
                 baseline_path: baseline,
                 baseline_migrations_dir,
+                bootstrap_sql_path: bootstrap_sql,
                 seed_sql_path: seed_sql,
                 post_upgrade_verify_sql_path: post_upgrade_verify_sql,
                 extensions,
