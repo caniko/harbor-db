@@ -216,7 +216,7 @@ fn committed_inventory_is_individual_and_migration_bound() {
             .iter()
             .filter(|case| case.id.starts_with("rust."))
             .count(),
-        21
+        23
     );
     assert!(!suite.coverage(Profile::Full).is_complete());
     assert!(suite.capabilities.iter().any(|capability| {

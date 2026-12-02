@@ -3992,6 +3992,8 @@ selectors = [
   "apply_runs_dependencies_before_selected_operation",
   "operator_operation_requires_selection_and_confirmation",
   "check_preserves_pending_exit_semantics",
+  "check_keep_going_runs_independent_checks_and_blocks_dependents",
+  "keep_going_is_strictly_rejected_in_apply_and_restore_modes",
   "restore_repairs_pending_operations_and_verifies",
   "restore_leaves_current_operations_untouched",
   "restore_reports_pending_when_repair_does_not_converge",
@@ -7572,3 +7574,39 @@ capability = "nixos"
 operation = "nixos.rehearsal"
 dimension = "rejection"
 evidence = "Evaluation rejects superuserExtensions without a database, a rehearsed runner that uses credentials, a bootstrap superuser equal to the owner and a rehearsal state directory equal to the project's, and refuses superuserExtensions when the project's provisioning target, environment PGHOST/PGPORT or databaseUrl host/port names a cluster other than the local one the pre-start targets. The URL guard fails closed: repeated host/port query keywords, authority/query conflicts, comma-separated hosts, query keys outside a small non-targeting allowlist (hostaddr, service, ...), percent-encoded query keys, keyword/value connection strings that are not postgres:// URIs, and PGSERVICE/PGSERVICEFILE/PGHOSTADDR/PGSYSCONFDIR in the environment are refused; a local postgres:// or postgresql:// URI with dbname is accepted. DATABASE_URL and PG* project environment never reach rehearsal steps."
+
+[[inventories]]
+origin = "rust"
+id_prefix = "native.audit."
+selector_prefix = ""
+source = "tests/audit.rs"
+argv_prefix = ["cargo", "test", "--locked", "--all-features", "--test", "audit"]
+argv_suffix = ["--", "--exact"]
+profile = "fast"
+maturity = "crystallized"
+selectors = [
+  "append_only_update_appends_only_strictly_newer_migrations",
+  "audit_collects_all_violations_in_one_pass_and_emits_simit_findings",
+]
+
+[[inventories]]
+origin = "rust"
+id_prefix = "native.qualify_pg."
+selector_prefix = ""
+source = "tests/qualify_pg.rs"
+argv_prefix = [
+  "cargo",
+  "test",
+  "--locked",
+  "--all-features",
+  "--test",
+  "qualify_pg",
+]
+argv_suffix = ["--", "--exact"]
+profile = "integration"
+maturity = "crystallized"
+platforms = ["x86_64-linux", "aarch64-linux"]
+depends_on = ["prerequisite.disposable-postgres"]
+deadline_seconds = 600
+resources = { cpu = 2, memory_mib = 1024, disk_mib = 1024, exclusive = [] }
+selectors = ["qualify_all_five_checks_pass_on_clean_migrations"]

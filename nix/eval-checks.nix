@@ -18,8 +18,7 @@
           inherit (assertion) name message;
         })
         assertions
-      else
-        throw "${name}: ${toString (builtins.length failedAssertions)} eval assertion(s) failed:\n${failureReport}";
+      else throw "${name}: ${toString (builtins.length failedAssertions)} eval assertion(s) failed:\n${failureReport}";
   in
     pkgs.runCommand name {
       assertionsJson = builtins.toJSON checkedAssertions;
