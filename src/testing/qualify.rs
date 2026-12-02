@@ -500,7 +500,7 @@ fn load_sorted_migrations(dir: &Path) -> Result<Vec<MigrationFile>, QualifyError
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if !name.ends_with(".sql") {
+        if !name.ends_with(".sql") || name.ends_with(".down.sql") {
             continue;
         }
         let version = parse_version(name).unwrap_or(i64::MAX);
@@ -576,10 +576,12 @@ fn has_sqlx_no_transaction_directive(sql_path: &Path) -> bool {
     let Ok(text) = fs::read_to_string(sql_path) else {
         return false;
     };
-    text.lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .is_some_and(|first| first.eq_ignore_ascii_case("-- no-transaction"))
+    text.starts_with("-- no-transaction")
+}
+
+fn quote_psql_path(path: &Path) -> String {
+    let raw = path.display().to_string();
+    format!("'{}'", raw.replace('\'', "''"))
 }
 
 fn run_sql_file_as_role(
@@ -635,44 +637,135 @@ fn apply_migration_files(
     check_id: &str,
     phase: &str,
 ) -> Vec<QualifyFinding> {
-    let mut findings = Vec::new();
+    if migrations.is_empty() {
+        return Vec::new();
+    }
+    // Replay the entire migration stream on one persistent PostgreSQL session
+    // (matching SQLx's migrator connection semantics so session state like
+    // `SET search_path` carries across files) while keeping per-file
+    // transaction boundaries and exact per-file failure attribution.
+    let mut script = String::new();
     for mig in migrations {
-        if let Err(stderr) = run_sql_file_as_role(pg_bin_dir, cluster, db, owner_role, &mig.path) {
-            findings.push(QualifyFinding {
-                check_id: check_id.to_owned(),
-                fingerprint: format!("database/migration-{phase}:sql-error:{}", mig.name),
-                category: format!("database/migration-{phase}"),
-                rule: "harbor-db.migration-sql-error".to_owned(),
-                subject: format!("migrations/{}", mig.name),
-                path: Some(format!("migrations/{}", mig.name)),
-                what_broke: format!(
-                    "Migration `{}` failed during {phase} execution on PostgreSQL.",
-                    mig.name
-                ),
-                excerpt: stderr.chars().take(1500).collect(),
-                diagnosis_status: "confirmed",
-                diagnosis_summary: format!(
-                    "PostgreSQL rejected `{}` under role `{owner_role}` during {phase} rehearsal.",
-                    mig.name
-                ),
-                provenance: vec![
-                    format!("pg-db:{db}"),
-                    format!("pg-role:{owner_role}"),
-                    format!("migration:{}", mig.name),
-                ],
-                action_kind: "investigate",
-                action_summary: format!(
-                    "Fix the SQL error in `{}` reported by PostgreSQL and re-run qualification.",
-                    mig.name
-                ),
-            });
-            // Within one database's sequential migration stream, later migrations
-            // depend on earlier DDL state, so stop applying to THIS db while
-            // independent checks (upgrade/baseline/etc.) still run.
-            break;
+        script.push_str("\\echo __HARBOR_MIG_START__:");
+        script.push_str(&mig.name);
+        script.push('\n');
+        let no_tx = has_sqlx_no_transaction_directive(&mig.path);
+        if !no_tx {
+            script.push_str("BEGIN;\n");
+        }
+        script.push_str("\\i ");
+        script.push_str(&quote_psql_path(&mig.path));
+        script.push('\n');
+        if !no_tx {
+            script.push_str("COMMIT;\n");
         }
     }
-    findings
+
+    let mut cmd = match pg_bin_dir {
+        Some(dir) => Command::new(dir.join("psql")),
+        None => pg_command_for("psql"),
+    };
+    cmd.arg("-h")
+        .arg(cluster.socket_dir())
+        .arg("-U")
+        .arg(owner_role)
+        .arg("-d")
+        .arg(db)
+        .arg("-X")
+        .arg("-q")
+        .arg("-v")
+        .arg("ON_ERROR_STOP=1")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            return vec![QualifyFinding {
+                check_id: check_id.to_owned(),
+                fingerprint: format!("database/migration-{phase}:psql-spawn-error"),
+                category: format!("database/migration-{phase}"),
+                rule: "harbor-db.migration-sql-error".to_owned(),
+                subject: format!("db:{db}"),
+                path: None,
+                what_broke: format!("Failed to spawn psql for {phase} migration replay: {err}"),
+                excerpt: err.to_string(),
+                diagnosis_status: "confirmed",
+                diagnosis_summary: "Could not start psql session for migration replay.".to_owned(),
+                provenance: vec![format!("pg-db:{db}"), format!("pg-role:{owner_role}")],
+                action_kind: "investigate",
+                action_summary: "Verify PostgreSQL binaries are available on PATH or --pg-bin-dir."
+                    .to_owned(),
+            }];
+        }
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        use std::io::Write as _;
+        let _ = stdin.write_all(script.as_bytes());
+    }
+    let output = match child.wait_with_output() {
+        Ok(out) => out,
+        Err(err) => {
+            return vec![QualifyFinding {
+                check_id: check_id.to_owned(),
+                fingerprint: format!("database/migration-{phase}:psql-wait-error"),
+                category: format!("database/migration-{phase}"),
+                rule: "harbor-db.migration-sql-error".to_owned(),
+                subject: format!("db:{db}"),
+                path: None,
+                what_broke: format!("Failed waiting for psql during {phase} replay: {err}"),
+                excerpt: err.to_string(),
+                diagnosis_status: "confirmed",
+                diagnosis_summary: "psql process failed during migration replay.".to_owned(),
+                provenance: vec![format!("pg-db:{db}"), format!("pg-role:{owner_role}")],
+                action_kind: "investigate",
+                action_summary: "Re-run qualification and inspect PostgreSQL logs.".to_owned(),
+            }];
+        }
+    };
+    if output.status.success() {
+        return Vec::new();
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let failing_name = stdout
+        .lines()
+        .filter_map(|line| line.strip_prefix("__HARBOR_MIG_START__:"))
+        .next_back()
+        .map(str::trim)
+        .unwrap_or_else(|| migrations[0].name.as_str());
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    let excerpt = if stderr.is_empty() {
+        format!("psql exited with status {:?}", output.status.code())
+    } else {
+        stderr.chars().take(1500).collect()
+    };
+    vec![QualifyFinding {
+        check_id: check_id.to_owned(),
+        fingerprint: format!("database/migration-{phase}:sql-error:{failing_name}"),
+        category: format!("database/migration-{phase}"),
+        rule: "harbor-db.migration-sql-error".to_owned(),
+        subject: format!("migrations/{failing_name}"),
+        path: Some(format!("migrations/{failing_name}")),
+        what_broke: format!(
+            "Migration `{failing_name}` failed during {phase} execution on PostgreSQL."
+        ),
+        excerpt,
+        diagnosis_status: "confirmed",
+        diagnosis_summary: format!(
+            "PostgreSQL rejected `{failing_name}` under role `{owner_role}` during {phase} rehearsal."
+        ),
+        provenance: vec![
+            format!("pg-db:{db}"),
+            format!("pg-role:{owner_role}"),
+            format!("migration:{failing_name}"),
+        ],
+        action_kind: "investigate",
+        action_summary: format!(
+            "Fix the SQL error in `{failing_name}` reported by PostgreSQL and re-run qualification."
+        ),
+    }]
 }
 
 fn run_upgrade_rehearsal(
@@ -684,16 +777,21 @@ fn run_upgrade_rehearsal(
 ) -> Result<(CheckDisposition, Vec<QualifyFinding>), QualifyError> {
     let (baseline_files, delta_files) = if let Some(base_dir) = &config.baseline_migrations_dir {
         let base = load_sorted_migrations(base_dir)?;
-        let max_base_version = base
+        let base_versions: BTreeSet<i64> = base
             .iter()
             .filter(|m| m.version != i64::MAX)
             .map(|m| m.version)
-            .max()
-            .unwrap_or(-1);
+            .collect();
         let base_names: BTreeSet<String> = base.iter().map(|m| m.name.clone()).collect();
+        // Match SQLx's migrator: replay EVERY unapplied forward migration,
+        // including any out-of-order migration whose version falls below the
+        // baseline head.
         let delta: Vec<MigrationFile> = candidate_migrations
             .iter()
-            .filter(|m| !base_names.contains(&m.name) && m.version > max_base_version)
+            .filter(|m| {
+                !base_names.contains(&m.name)
+                    && (m.version == i64::MAX || !base_versions.contains(&m.version))
+            })
             .cloned()
             .collect();
         (base, delta)
@@ -898,20 +996,102 @@ fn normalized_schema_dump(
         ));
     }
     let text = String::from_utf8_lossy(&output.stdout);
-    let lines = text
-        .lines()
-        .map(str::trim_end)
-        .filter(|line| {
-            !line.is_empty()
-                && !line.starts_with("--")
-                && !line.starts_with("\\restrict ")
-                && !line.starts_with("\\unrestrict ")
-                && !line.starts_with("SET ")
-                && !line.starts_with("SELECT pg_catalog.set_config(")
-        })
-        .map(str::to_owned)
-        .collect();
-    Ok(lines)
+    Ok(normalize_schema_dump(&text))
+}
+
+/// Normalize `pg_dump --schema-only` output by stripping dump-level session
+/// metadata outside dollar-quoted function bodies while preserving every byte
+/// inside `$tag$...$tag$` bodies verbatim.
+fn normalize_schema_dump(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut active_dollar_tag: Option<String> = None;
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim_end();
+        let started_inside = active_dollar_tag.is_some();
+        update_dollar_quote_state(line, &mut active_dollar_tag);
+        if started_inside {
+            out.push(line.to_owned());
+            continue;
+        }
+        if line.is_empty()
+            || line.starts_with("--")
+            || line.starts_with("\\restrict ")
+            || line.starts_with("\\unrestrict ")
+            || line.starts_with("SET ")
+            || line.starts_with("SELECT pg_catalog.set_config(")
+        {
+            continue;
+        }
+        out.push(line.to_owned());
+    }
+    out
+}
+
+fn update_dollar_quote_state(line: &str, active_tag: &mut Option<String>) {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut in_single_quote = false;
+
+    while i < bytes.len() {
+        if let Some(tag) = active_tag.as_deref() {
+            if line[i..].starts_with(tag) {
+                i += tag.len();
+                *active_tag = None;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if in_single_quote {
+            if bytes[i] == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                } else {
+                    in_single_quote = false;
+                    i += 1;
+                }
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            break;
+        }
+        if bytes[i] == b'\'' {
+            in_single_quote = true;
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'$'
+            && let Some(tag) = parse_dollar_tag(&line[i..])
+        {
+            i += tag.len();
+            *active_tag = Some(tag.to_owned());
+            continue;
+        }
+        i += 1;
+    }
+}
+
+fn parse_dollar_tag(s: &str) -> Option<&str> {
+    let rest = s.strip_prefix('$')?;
+    let end = rest.find('$')?;
+    let inner = &rest[..end];
+    if inner.is_empty()
+        || (inner
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+            && inner
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+    {
+        Some(&s[..end + 2])
+    } else {
+        None
+    }
 }
 
 fn simple_line_diff(fresh: &[String], upgrade: &[String]) -> String {
@@ -950,6 +1130,42 @@ fn audit_effective_privileges(
     let app_role = &config.app_role;
     let owner_role = &config.owner_role;
 
+    // 0. Schema USAGE privilege for every audited schema (required by PostgreSQL
+    // before any object privilege inside that schema can be used at runtime).
+    let schema_rows = cluster.query_lines(
+        db,
+        &format!(
+            "SELECT nspname \
+             FROM pg_namespace \
+             WHERE nspname IN ({schema_list}) \
+               AND NOT has_schema_privilege('{app_role}', oid, 'USAGE') \
+             ORDER BY nspname;"
+        ),
+    )?;
+    for schema in schema_rows {
+        findings.push(QualifyFinding {
+            check_id: "db/pg-effective-privileges".to_owned(),
+            fingerprint: format!("database/privileges:missing-schema-usage:{schema}:{app_role}"),
+            category: "database/privileges".to_owned(),
+            rule: "harbor-db.missing-schema-usage".to_owned(),
+            subject: schema.clone(),
+            path: None,
+            what_broke: format!(
+                "Runtime role `{app_role}` lacks USAGE privilege on schema `{schema}` ({label} DB)."
+            ),
+            excerpt: format!("has_schema_privilege('{app_role}', '{schema}', 'USAGE') = false"),
+            diagnosis_status: "confirmed",
+            diagnosis_summary: format!(
+                "PostgreSQL requires schema USAGE before `{app_role}` can access objects in schema `{schema}`."
+            ),
+            provenance: vec![format!(
+                "pg-catalog:has_schema_privilege:{db}:{app_role}:{schema}"
+            )],
+            action_kind: "deterministic",
+            action_summary: format!("GRANT USAGE ON SCHEMA \"{schema}\" TO \"{app_role}\";"),
+        });
+    }
+
     // 1. Catalog-level effective table privileges (`has_table_privilege`).
     let required_tables: BTreeSet<&str> = config
         .required_app_tables
@@ -984,10 +1200,12 @@ fn audit_effective_privileges(
         }
         let fq_table = parts[0];
         let short_name = fq_table.split('.').nth(1).unwrap_or(fq_table);
+        let is_explicitly_required =
+            required_tables.contains(fq_table) || required_tables.contains(short_name);
         let must_check = if required_tables.is_empty() {
             true
         } else {
-            required_tables.contains(fq_table) || required_tables.contains(short_name)
+            is_explicitly_required
         };
         if !must_check {
             continue;
@@ -1002,7 +1220,10 @@ fn audit_effective_privileges(
         let missing: Vec<&str> = perms
             .iter()
             .filter(|(perm, granted)| {
-                !*granted && (config.require_crud_on_all_tables || *perm == "SELECT")
+                !*granted
+                    && (config.require_crud_on_all_tables
+                        || is_explicitly_required
+                        || *perm == "SELECT")
             })
             .map(|(perm, _)| *perm)
             .collect();
@@ -1044,18 +1265,20 @@ fn audit_effective_privileges(
         }
     }
 
-    // 2. Forbidden PUBLIC grants on sensitive tables.
+    // 2. Forbidden PUBLIC grants on sensitive tables (all table privileges).
     if !config.forbid_public_tables.is_empty() {
         for table in &config.forbid_public_tables {
             let escaped = table.replace('\'', "''");
             let rows = cluster.query_lines(
                 db,
                 &format!(
-                    "SELECT has_table_privilege('public', to_regclass('{escaped}'), 'SELECT') \
-                     WHERE to_regclass('{escaped}') IS NOT NULL;"
+                    "SELECT string_agg(priv, ',' ORDER BY priv) \
+                     FROM unnest(ARRAY['SELECT','INSERT','UPDATE','DELETE','TRUNCATE','REFERENCES','TRIGGER']) AS priv \
+                     WHERE to_regclass('{escaped}') IS NOT NULL \
+                       AND has_table_privilege('public', to_regclass('{escaped}'), priv);"
                 ),
             )?;
-            if matches!(rows.first().map(String::as_str), Some("t" | "true")) {
+            if let Some(granted) = rows.first().map(|s| s.trim()).filter(|s| !s.is_empty()) {
                 findings.push(QualifyFinding {
                     check_id: "db/pg-effective-privileges".to_owned(),
                     fingerprint: format!("database/privileges:public-grant:{table}"),
@@ -1064,12 +1287,14 @@ fn audit_effective_privileges(
                     subject: table.clone(),
                     path: None,
                     what_broke: format!(
-                        "`PUBLIC` has SELECT privilege on sensitive table `{table}` ({label} DB)."
+                        "`PUBLIC` has forbidden privilege(s) ({granted}) on sensitive table `{table}` ({label} DB)."
                     ),
-                    excerpt: format!("has_table_privilege('public', '{table}', 'SELECT') = true"),
+                    excerpt: format!(
+                        "has_table_privilege('public', '{table}', [{granted}]) = true"
+                    ),
                     diagnosis_status: "confirmed",
                     diagnosis_summary:
-                        "Unrestricted PUBLIC grant exposes table data to any database role."
+                        "Unrestricted PUBLIC grant exposes sensitive table access to any database role."
                             .to_owned(),
                     provenance: vec![format!(
                         "pg-catalog:has_table_privilege:{db}:public:{table}"
@@ -1084,6 +1309,9 @@ fn audit_effective_privileges(
     // 3. Sequence USAGE privilege for runtime role.
     // Materialize `c.relkind = 'S'` before invoking `has_sequence_privilege`
     // so PostgreSQL never evaluates it on non-sequence rows (e.g. pg_toast).
+    // Exclude extension-owned sequences (`deptype = 'e'`) and identity-owned
+    // sequences (`deptype = 'i'`), which PostgreSQL evaluates via
+    // `nextval_internal` without requiring runtime USAGE grants.
     let seq_rows = cluster.query_lines(
         db,
         &format!(
@@ -1095,7 +1323,7 @@ fn audit_effective_privileges(
                  AND c.relkind = 'S' \
                  AND NOT EXISTS ( \
                    SELECT 1 FROM pg_depend d \
-                   WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e' \
+                   WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype IN ('e', 'i') \
                  ) \
              ) \
              SELECT fq_name FROM seqs \

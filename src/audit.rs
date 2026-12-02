@@ -119,10 +119,13 @@ pub fn audit_migrations(options: &AuditOptions) -> Result<AuditReport, AuditErro
     let mut violations = Vec::new();
     let baseline_display = options.baseline_path.display().to_string();
 
-    // 1. Duplicate migration version prefixes.
+    // 1. Duplicate migration version prefixes (allowing valid SQLx `.up.sql` / `.down.sql` pairs).
     for (version, mut names) in by_version {
-        if names.len() > 1 {
-            names.sort();
+        names.sort();
+        let is_reversible_pair = names.len() == 2
+            && names.iter().filter(|n| n.ends_with(".up.sql")).count() == 1
+            && names.iter().filter(|n| n.ends_with(".down.sql")).count() == 1;
+        if names.len() > 1 && !is_reversible_pair {
             violations.push(AuditViolation {
                 rule: "harbor-db.duplicate-version",
                 subject: format!("migration-version:{version}"),
