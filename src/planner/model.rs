@@ -385,6 +385,11 @@ pub struct RunOptions {
     pub operations: BTreeSet<String>,
     /// Permit operator-confirmed operations during apply.
     pub confirm: bool,
+    /// In read-only `RunMode::Check`, continue executing independent check
+    /// operations after a failure while marking dependents `Blocked`.
+    /// Strictly rejected in `RunMode::Apply` and `RunMode::Restore` to preserve
+    /// production apply safety.
+    pub keep_going: bool,
 }
 
 /// Result for one operation.
@@ -402,6 +407,15 @@ pub enum OperationStatus {
     SkippedRestore,
     /// Restore applied a pending operation and the re-check reported current.
     Restored,
+    /// Read-only check command failed in `keep_going` mode with the given exit
+    /// status.
+    Failed(i32),
+    /// Read-only check was not run in `keep_going` mode because one or more
+    /// prerequisite operations failed or were blocked.
+    Blocked {
+        /// Upstream operation IDs that failed or were blocked.
+        blocked_by: Vec<String>,
+    },
 }
 
 /// Execution report returned by the library and CLI.
@@ -420,6 +434,17 @@ impl RunReport {
         self.operations
             .iter()
             .any(|(_, status)| *status == OperationStatus::Pending)
+    }
+
+    /// Whether any check failed or was blocked in `keep_going` mode.
+    #[must_use]
+    pub fn has_failures(&self) -> bool {
+        self.operations.iter().any(|(_, status)| {
+            matches!(
+                status,
+                OperationStatus::Failed(_) | OperationStatus::Blocked { .. }
+            )
+        })
     }
 }
 
@@ -442,13 +467,17 @@ fn validate_credential_name(name: &str, context: &str) -> Result<(), MigrationEr
 
 impl fmt::Display for OperationStatus {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::Applied => "applied",
-            Self::Current => "current",
-            Self::Pending => "pending",
-            Self::SkippedManual => "skipped-manual",
-            Self::SkippedRestore => "skipped-restore",
-            Self::Restored => "restored",
-        })
+        match self {
+            Self::Applied => formatter.write_str("applied"),
+            Self::Current => formatter.write_str("current"),
+            Self::Pending => formatter.write_str("pending"),
+            Self::SkippedManual => formatter.write_str("skipped-manual"),
+            Self::SkippedRestore => formatter.write_str("skipped-restore"),
+            Self::Restored => formatter.write_str("restored"),
+            Self::Failed(code) => write!(formatter, "failed(exit={code})"),
+            Self::Blocked { blocked_by } => {
+                write!(formatter, "blocked(by={})", blocked_by.join(","))
+            }
+        }
     }
 }

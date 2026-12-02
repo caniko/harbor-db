@@ -1,4 +1,4 @@
-use std::{env, path::Path, process::Stdio};
+use std::{collections::BTreeSet, env, path::Path, process::Stdio};
 
 use tokio::process::Command;
 
@@ -48,6 +48,12 @@ pub async fn run_plan(
     options: &RunOptions,
 ) -> Result<RunReport, MigrationError> {
     plan.validate()?;
+    if options.keep_going && mode != RunMode::Check {
+        return Err(MigrationError::InvalidPlan(
+            "keep_going is only permitted in read-only check mode; apply and restore always fail fast"
+                .to_owned(),
+        ));
+    }
     let selected = options.operations.clone();
     let order = plan.execution_order(&selected)?;
     let selected_explicitly = !selected.is_empty();
@@ -94,6 +100,7 @@ pub async fn run_plan(
         plan: plan.name.clone(),
         operations: Vec::new(),
     };
+    let mut failed_or_blocked = BTreeSet::new();
 
     for operation in order {
         if mode == RunMode::Apply && operation.lifecycle == Lifecycle::Restore {
@@ -110,6 +117,38 @@ pub async fn run_plan(
         }
         let status = match mode {
             RunMode::Apply => run_command(&operation.id, &operation.apply, RunMode::Apply).await?,
+            RunMode::Check if options.keep_going => {
+                let blocked_by: Vec<String> = operation
+                    .depends_on
+                    .iter()
+                    .filter(|dep| failed_or_blocked.contains(dep.as_str()))
+                    .cloned()
+                    .collect();
+                if !blocked_by.is_empty() {
+                    failed_or_blocked.insert(operation.id.clone());
+                    OperationStatus::Blocked { blocked_by }
+                } else {
+                    match operation.check.as_ref() {
+                        None => {
+                            failed_or_blocked.insert(operation.id.clone());
+                            OperationStatus::Failed(1)
+                        }
+                        Some(check_spec) => {
+                            match run_command(&operation.id, check_spec, RunMode::Check).await {
+                                Ok(status) => status,
+                                Err(MigrationError::CommandFailed { status, .. }) => {
+                                    failed_or_blocked.insert(operation.id.clone());
+                                    OperationStatus::Failed(status)
+                                }
+                                Err(_) => {
+                                    failed_or_blocked.insert(operation.id.clone());
+                                    OperationStatus::Failed(1)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             RunMode::Check => {
                 run_command(
                     &operation.id,

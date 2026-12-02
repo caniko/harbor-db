@@ -162,6 +162,7 @@ async fn apply_runs_dependencies_before_selected_operation() {
         &RunOptions {
             operations: ["child".to_owned()].into_iter().collect(),
             confirm: false,
+            keep_going: false,
         },
     )
     .await
@@ -188,6 +189,7 @@ async fn operator_operation_requires_selection_and_confirmation() {
     let selected = RunOptions {
         operations: ["operator".to_owned()].into_iter().collect(),
         confirm: false,
+        keep_going: false,
     };
     assert!(matches!(
         run_plan(&plan, RunMode::Apply, &selected).await,
@@ -294,9 +296,69 @@ async fn restore_requires_checks_and_operator_confirmation() {
     let selected = RunOptions {
         operations: ["operator".to_owned()].into_iter().collect(),
         confirm: false,
+        keep_going: false,
     };
     assert!(matches!(
         run_plan(&plan(vec![operator]), RunMode::Restore, &selected).await,
         Err(MigrationError::ConfirmationRequired(_))
+    ));
+}
+
+#[tokio::test]
+async fn check_keep_going_runs_independent_checks_and_blocks_dependents() {
+    let mut failing = operation("schema", &[]);
+    failing.check = Some(CommandSpec::new("sh", ["-c", "exit 1"]));
+
+    let mut dependent = operation("seed", &["schema"]);
+    dependent.check = Some(CommandSpec::new("sh", ["-c", "exit 0"]));
+
+    let mut independent = operation("extensions", &[]);
+    independent.check = Some(CommandSpec::new("sh", ["-c", "exit 0"]));
+
+    let mut independent_fail = operation("privileges", &[]);
+    independent_fail.check = Some(CommandSpec::new("sh", ["-c", "exit 3"]));
+
+    let report = run_plan(
+        &plan(vec![failing, dependent, independent, independent_fail]),
+        RunMode::Check,
+        &RunOptions {
+            keep_going: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("keep_going check returns full report");
+
+    assert!(report.has_failures());
+    assert_eq!(
+        report.operations,
+        vec![
+            ("schema".to_owned(), OperationStatus::Failed(1)),
+            (
+                "seed".to_owned(),
+                OperationStatus::Blocked {
+                    blocked_by: vec!["schema".to_owned()]
+                }
+            ),
+            ("extensions".to_owned(), OperationStatus::Current),
+            ("privileges".to_owned(), OperationStatus::Failed(3)),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn keep_going_is_strictly_rejected_in_apply_and_restore_modes() {
+    let sample = plan(vec![operation("schema", &[])]);
+    let opts = RunOptions {
+        keep_going: true,
+        ..Default::default()
+    };
+    assert!(matches!(
+        run_plan(&sample, RunMode::Apply, &opts).await,
+        Err(MigrationError::InvalidPlan(_))
+    ));
+    assert!(matches!(
+        run_plan(&sample, RunMode::Restore, &opts).await,
+        Err(MigrationError::InvalidPlan(_))
     ));
 }

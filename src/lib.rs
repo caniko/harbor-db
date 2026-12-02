@@ -10,6 +10,7 @@ mod planner;
 
 pub use planner::*;
 
+pub mod audit;
 pub mod storage;
 
 #[cfg(feature = "testing")]
