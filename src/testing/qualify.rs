@@ -554,6 +554,16 @@ fn prepare_database(
     Ok(())
 }
 
+fn has_sqlx_no_transaction_directive(sql_path: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(sql_path) else {
+        return false;
+    };
+    text.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .is_some_and(|first| first.eq_ignore_ascii_case("-- no-transaction"))
+}
+
 fn run_sql_file_as_role(
     pg_bin_dir: Option<&Path>,
     cluster: &EphemeralCluster,
@@ -565,8 +575,7 @@ fn run_sql_file_as_role(
         Some(dir) => Command::new(dir.join("psql")),
         None => pg_command_for("psql"),
     };
-    let output = cmd
-        .arg("-h")
+    cmd.arg("-h")
         .arg(cluster.socket_dir())
         .arg("-U")
         .arg(role)
@@ -575,8 +584,11 @@ fn run_sql_file_as_role(
         .arg("-X")
         .arg("-q")
         .arg("-v")
-        .arg("ON_ERROR_STOP=1")
-        .arg("--single-transaction")
+        .arg("ON_ERROR_STOP=1");
+    if !has_sqlx_no_transaction_directive(sql_path) {
+        cmd.arg("--single-transaction");
+    }
+    let output = cmd
         .arg("-f")
         .arg(sql_path)
         .output()
