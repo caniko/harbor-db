@@ -177,7 +177,7 @@ pub fn qualify_postgres(config: &QualifyConfig) -> Result<QualifyReport, Qualify
     validate_identifier(&config.owner_role)?;
     validate_identifier(&config.app_role)?;
     for ext in &config.extensions {
-        validate_identifier(ext)?;
+        validate_extension_name(ext)?;
     }
     for schema in &config.schemas {
         validate_identifier(schema)?;
@@ -303,15 +303,23 @@ pub fn qualify_postgres(config: &QualifyConfig) -> Result<QualifyReport, Qualify
         &config.extensions,
         config.bootstrap_sql_path.as_deref(),
     )?;
-    let fresh_findings = apply_migration_files(
-        config.pg_bin_dir.as_deref(),
-        &cluster,
-        fresh_db,
-        &config.owner_role,
-        &candidate_migrations,
-        "db/pg-fresh-install",
-        "fresh",
-    );
+    let fresh_findings = {
+        let dup_findings =
+            check_duplicate_forward_versions(&candidate_migrations, "db/pg-fresh-install", "fresh");
+        if dup_findings.is_empty() {
+            apply_migration_files(
+                config.pg_bin_dir.as_deref(),
+                &cluster,
+                fresh_db,
+                &config.owner_role,
+                &candidate_migrations,
+                "db/pg-fresh-install",
+                "fresh",
+            )
+        } else {
+            dup_findings
+        }
+    };
     let fresh_ok = fresh_findings.is_empty();
     let fresh_count = fresh_findings.len();
     findings.extend(fresh_findings);
@@ -473,6 +481,69 @@ pub fn qualify_postgres(config: &QualifyConfig) -> Result<QualifyReport, Qualify
     }
 
     Ok(report)
+}
+
+fn validate_extension_name(name: &str) -> Result<(), EphemeralClusterError> {
+    let bytes = name.as_bytes();
+    let valid = !bytes.is_empty()
+        && bytes.len() <= 63
+        && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-');
+    if valid {
+        Ok(())
+    } else {
+        Err(EphemeralClusterError::InvalidIdentifier(name.to_owned()))
+    }
+}
+
+fn check_duplicate_forward_versions(
+    migrations: &[MigrationFile],
+    check_id: &str,
+    phase: &str,
+) -> Vec<QualifyFinding> {
+    let mut by_version: std::collections::BTreeMap<i64, Vec<&str>> =
+        std::collections::BTreeMap::new();
+    for mig in migrations {
+        if mig.version != i64::MAX {
+            by_version
+                .entry(mig.version)
+                .or_default()
+                .push(mig.name.as_str());
+        }
+    }
+    let mut findings = Vec::new();
+    for (version, names) in by_version {
+        if names.len() > 1 {
+            findings.push(QualifyFinding {
+                check_id: check_id.to_owned(),
+                fingerprint: format!("database/migration-{phase}:duplicate-version:{version}"),
+                category: format!("database/migration-{phase}"),
+                rule: "harbor-db.duplicate-version".to_owned(),
+                subject: format!("migration-version:{version}"),
+                path: Some(names.join(", ")),
+                what_broke: format!(
+                    "Multiple forward migration files share numeric version {version}: {}",
+                    names.join(", ")
+                ),
+                excerpt: format!("version={version} files={names:?}"),
+                diagnosis_status: "confirmed",
+                diagnosis_summary:
+                    "SQLx stores applied forward migration versions as the primary key in `_sqlx_migrations`, so duplicate forward versions fail at runtime."
+                        .to_owned(),
+                provenance: names
+                    .iter()
+                    .map(|n| format!("migrations-dir:{n}"))
+                    .collect(),
+                action_kind: "deterministic",
+                action_summary: format!(
+                    "Renumber the duplicate forward migration version {version} to a strictly unique version above the current head."
+                ),
+            });
+        }
+    }
+    findings
 }
 
 #[derive(Debug, Clone)]
