@@ -661,11 +661,33 @@ fn apply_migration_files(
         }
     }
 
+    let script_path = cluster
+        .socket_dir()
+        .join(format!("harbor-replay-{db}-{phase}.sql"));
+    if let Err(err) = fs::write(&script_path, script.as_bytes()) {
+        return vec![QualifyFinding {
+            check_id: check_id.to_owned(),
+            fingerprint: format!("database/migration-{phase}:script-write-error"),
+            category: format!("database/migration-{phase}"),
+            rule: "harbor-db.migration-sql-error".to_owned(),
+            subject: format!("db:{db}"),
+            path: None,
+            what_broke: format!("Failed to write temporary replay script for {phase}: {err}"),
+            excerpt: err.to_string(),
+            diagnosis_status: "confirmed",
+            diagnosis_summary: "Could not write migration replay script file.".to_owned(),
+            provenance: vec![format!("pg-db:{db}"), format!("pg-role:{owner_role}")],
+            action_kind: "investigate",
+            action_summary: "Verify disk space and temporary directory permissions.".to_owned(),
+        }];
+    }
+
     let mut cmd = match pg_bin_dir {
         Some(dir) => Command::new(dir.join("psql")),
         None => pg_command_for("psql"),
     };
-    cmd.arg("-h")
+    let output_res = cmd
+        .arg("-h")
         .arg(cluster.socket_dir())
         .arg("-U")
         .arg(owner_role)
@@ -675,12 +697,12 @@ fn apply_migration_files(
         .arg("-q")
         .arg("-v")
         .arg("ON_ERROR_STOP=1")
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-
-    let mut child = match cmd.spawn() {
-        Ok(child) => child,
+        .arg("-f")
+        .arg(&script_path)
+        .output();
+    let _ = fs::remove_file(&script_path);
+    let output = match output_res {
+        Ok(out) => out,
         Err(err) => {
             return vec![QualifyFinding {
                 check_id: check_id.to_owned(),
@@ -697,30 +719,6 @@ fn apply_migration_files(
                 action_kind: "investigate",
                 action_summary: "Verify PostgreSQL binaries are available on PATH or --pg-bin-dir."
                     .to_owned(),
-            }];
-        }
-    };
-    if let Some(mut stdin) = child.stdin.take() {
-        use std::io::Write as _;
-        let _ = stdin.write_all(script.as_bytes());
-    }
-    let output = match child.wait_with_output() {
-        Ok(out) => out,
-        Err(err) => {
-            return vec![QualifyFinding {
-                check_id: check_id.to_owned(),
-                fingerprint: format!("database/migration-{phase}:psql-wait-error"),
-                category: format!("database/migration-{phase}"),
-                rule: "harbor-db.migration-sql-error".to_owned(),
-                subject: format!("db:{db}"),
-                path: None,
-                what_broke: format!("Failed waiting for psql during {phase} replay: {err}"),
-                excerpt: err.to_string(),
-                diagnosis_status: "confirmed",
-                diagnosis_summary: "psql process failed during migration replay.".to_owned(),
-                provenance: vec![format!("pg-db:{db}"), format!("pg-role:{owner_role}")],
-                action_kind: "investigate",
-                action_summary: "Re-run qualification and inspect PostgreSQL logs.".to_owned(),
             }];
         }
     };
@@ -1035,8 +1033,9 @@ fn update_dollar_quote_state(line: &str, active_tag: &mut Option<String>) {
 
     while i < bytes.len() {
         if let Some(tag) = active_tag.as_deref() {
-            if line[i..].starts_with(tag) {
-                i += tag.len();
+            let tag_bytes = tag.as_bytes();
+            if bytes[i..].starts_with(tag_bytes) {
+                i += tag_bytes.len();
                 *active_tag = None;
             } else {
                 i += 1;
@@ -1065,30 +1064,31 @@ fn update_dollar_quote_state(line: &str, active_tag: &mut Option<String>) {
             continue;
         }
         if bytes[i] == b'$'
-            && let Some(tag) = parse_dollar_tag(&line[i..])
+            && let Some(tag) = parse_dollar_tag(&bytes[i..])
         {
             i += tag.len();
-            *active_tag = Some(tag.to_owned());
+            *active_tag = Some(tag);
             continue;
         }
         i += 1;
     }
 }
 
-fn parse_dollar_tag(s: &str) -> Option<&str> {
-    let rest = s.strip_prefix('$')?;
-    let end = rest.find('$')?;
+fn parse_dollar_tag(bytes: &[u8]) -> Option<String> {
+    let rest = bytes.strip_prefix(b"$")?;
+    let end = rest.iter().position(|&b| b == b'$')?;
     let inner = &rest[..end];
     if inner.is_empty()
         || (inner
-            .as_bytes()
             .first()
             .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
             && inner
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || *b == b'_'))
     {
-        Some(&s[..end + 2])
+        std::str::from_utf8(&bytes[..end + 2])
+            .ok()
+            .map(str::to_owned)
     } else {
         None
     }
@@ -1202,11 +1202,9 @@ fn audit_effective_privileges(
         let short_name = fq_table.split('.').nth(1).unwrap_or(fq_table);
         let is_explicitly_required =
             required_tables.contains(fq_table) || required_tables.contains(short_name);
-        let must_check = if required_tables.is_empty() {
-            true
-        } else {
-            is_explicitly_required
-        };
+        let must_check = config.require_crud_on_all_tables
+            || required_tables.is_empty()
+            || is_explicitly_required;
         if !must_check {
             continue;
         }
