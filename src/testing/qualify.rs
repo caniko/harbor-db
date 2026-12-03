@@ -304,9 +304,12 @@ pub fn qualify_postgres(config: &QualifyConfig) -> Result<QualifyReport, Qualify
         config.bootstrap_sql_path.as_deref(),
     )?;
     let fresh_findings = {
-        let dup_findings =
-            check_duplicate_forward_versions(&candidate_migrations, "db/pg-fresh-install", "fresh");
-        if dup_findings.is_empty() {
+        let version_findings = validate_forward_migration_versions(
+            &candidate_migrations,
+            "db/pg-fresh-install",
+            "fresh",
+        );
+        if version_findings.is_empty() {
             apply_migration_files(
                 config.pg_bin_dir.as_deref(),
                 &cluster,
@@ -317,7 +320,7 @@ pub fn qualify_postgres(config: &QualifyConfig) -> Result<QualifyReport, Qualify
                 "fresh",
             )
         } else {
-            dup_findings
+            version_findings
         }
     };
     let fresh_ok = fresh_findings.is_empty();
@@ -498,22 +501,47 @@ fn validate_extension_name(name: &str) -> Result<(), EphemeralClusterError> {
     }
 }
 
-fn check_duplicate_forward_versions(
+fn validate_forward_migration_versions(
     migrations: &[MigrationFile],
     check_id: &str,
     phase: &str,
 ) -> Vec<QualifyFinding> {
     let mut by_version: std::collections::BTreeMap<i64, Vec<&str>> =
         std::collections::BTreeMap::new();
+    let mut findings = Vec::new();
     for mig in migrations {
-        if mig.version != i64::MAX {
+        if let Some(version) = mig.version {
             by_version
-                .entry(mig.version)
+                .entry(version)
                 .or_default()
                 .push(mig.name.as_str());
+        } else {
+            let rel_path = format!("migrations/{}", mig.name);
+            findings.push(QualifyFinding {
+                check_id: check_id.to_owned(),
+                fingerprint: format!("database/migration-{phase}:invalid-filename:{}", mig.name),
+                category: format!("database/migration-{phase}"),
+                rule: "harbor-db.invalid-filename".to_owned(),
+                subject: rel_path.clone(),
+                path: Some(rel_path),
+                what_broke: format!(
+                    "Forward migration file `{}` does not start with a numeric `<version>_` prefix.",
+                    mig.name
+                ),
+                excerpt: format!("filename={}", mig.name),
+                diagnosis_status: "confirmed",
+                diagnosis_summary:
+                    "SQLx requires forward migration filenames to begin with an integer version prefix followed by `_`."
+                        .to_owned(),
+                provenance: vec![format!("migrations-dir:{}", mig.name)],
+                action_kind: "deterministic",
+                action_summary: format!(
+                    "Rename `{}` to `<next_version>_<description>.sql` (or move non-migration SQL outside the migrations directory).",
+                    mig.name
+                ),
+            });
         }
     }
-    let mut findings = Vec::new();
     for (version, names) in by_version {
         if names.len() > 1 {
             findings.push(QualifyFinding {
@@ -548,7 +576,7 @@ fn check_duplicate_forward_versions(
 
 #[derive(Debug, Clone)]
 struct MigrationFile {
-    version: i64,
+    version: Option<i64>,
     name: String,
     path: PathBuf,
 }
@@ -574,14 +602,19 @@ fn load_sorted_migrations(dir: &Path) -> Result<Vec<MigrationFile>, QualifyError
         if !name.ends_with(".sql") || name.ends_with(".down.sql") {
             continue;
         }
-        let version = parse_version(name).unwrap_or(i64::MAX);
+        let version = parse_version(name);
         files.push(MigrationFile {
             version,
             name: name.to_owned(),
             path,
         });
     }
-    files.sort_by(|a, b| a.version.cmp(&b.version).then_with(|| a.name.cmp(&b.name)));
+    files.sort_by(|a, b| match (a.version, b.version) {
+        (Some(va), Some(vb)) => va.cmp(&vb).then_with(|| a.name.cmp(&b.name)),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => a.name.cmp(&b.name),
+    });
     Ok(files)
 }
 
@@ -846,11 +879,17 @@ fn run_upgrade_rehearsal(
 ) -> Result<(CheckDisposition, Vec<QualifyFinding>), QualifyError> {
     let (baseline_files, delta_files) = if let Some(base_dir) = &config.baseline_migrations_dir {
         let base = load_sorted_migrations(base_dir)?;
-        let base_versions: BTreeSet<i64> = base
-            .iter()
-            .filter(|m| m.version != i64::MAX)
-            .map(|m| m.version)
-            .collect();
+        let mut pre_findings =
+            validate_forward_migration_versions(&base, "db/pg-upgrade-rehearsal", "baseline");
+        pre_findings.extend(validate_forward_migration_versions(
+            candidate_migrations,
+            "db/pg-upgrade-rehearsal",
+            "upgrade-delta",
+        ));
+        if !pre_findings.is_empty() {
+            return Ok((CheckDisposition::Failed, pre_findings));
+        }
+        let base_versions: BTreeSet<i64> = base.iter().filter_map(|m| m.version).collect();
         let base_names: BTreeSet<String> = base.iter().map(|m| m.name.clone()).collect();
         // Match SQLx's migrator: replay EVERY unapplied forward migration,
         // including any out-of-order migration whose version falls below the
@@ -859,20 +898,28 @@ fn run_upgrade_rehearsal(
             .iter()
             .filter(|m| {
                 !base_names.contains(&m.name)
-                    && (m.version == i64::MAX || !base_versions.contains(&m.version))
+                    && m.version.is_none_or(|v| !base_versions.contains(&v))
             })
             .cloned()
             .collect();
         (base, delta)
     } else if let Some(head) = baseline_head {
+        let pre_findings = validate_forward_migration_versions(
+            candidate_migrations,
+            "db/pg-upgrade-rehearsal",
+            "upgrade",
+        );
+        if !pre_findings.is_empty() {
+            return Ok((CheckDisposition::Failed, pre_findings));
+        }
         let base: Vec<MigrationFile> = candidate_migrations
             .iter()
-            .filter(|m| m.version <= head)
+            .filter(|m| m.version.is_some_and(|v| v <= head))
             .cloned()
             .collect();
         let delta: Vec<MigrationFile> = candidate_migrations
             .iter()
-            .filter(|m| m.version > head && m.version != i64::MAX)
+            .filter(|m| m.version.is_some_and(|v| v > head))
             .cloned()
             .collect();
         (base, delta)
@@ -1243,6 +1290,7 @@ fn audit_effective_privileges(
         .iter()
         .map(String::as_str)
         .collect();
+    let mut matched_required: BTreeSet<&str> = BTreeSet::new();
     let table_rows = cluster.query_lines(
         db,
         &format!(
@@ -1271,8 +1319,19 @@ fn audit_effective_privileges(
         }
         let fq_table = parts[0];
         let short_name = fq_table.split('.').nth(1).unwrap_or(fq_table);
-        let is_explicitly_required =
-            required_tables.contains(fq_table) || required_tables.contains(short_name);
+        let matched_fq = if let Some(&req) = required_tables.get(fq_table) {
+            matched_required.insert(req);
+            true
+        } else {
+            false
+        };
+        let matched_short = if let Some(&req) = required_tables.get(short_name) {
+            matched_required.insert(req);
+            true
+        } else {
+            false
+        };
+        let is_explicitly_required = matched_fq || matched_short;
         let must_check = config.require_crud_on_all_tables
             || required_tables.is_empty()
             || is_explicitly_required;
@@ -1329,6 +1388,38 @@ fn audit_effective_privileges(
                 action_summary: format!(
                     "Grant {} on `{fq_table}` (and configure `ALTER DEFAULT PRIVILEGES FOR ROLE \"{owner_role}\"`) to `{app_role}`.",
                     missing.join(", ")
+                ),
+            });
+        }
+    }
+    for req in &required_tables {
+        if !matched_required.contains(req) {
+            findings.push(QualifyFinding {
+                check_id: "db/pg-effective-privileges".to_owned(),
+                fingerprint: format!("database/privileges:missing-required-table:{req}"),
+                category: "database/privileges".to_owned(),
+                rule: "harbor-db.missing-required-table".to_owned(),
+                subject: (*req).to_owned(),
+                path: None,
+                what_broke: format!(
+                    "Required application table `{req}` was not found in audited schemas ({}) on the {label} DB.",
+                    config.schemas.join(", ")
+                ),
+                excerpt: format!(
+                    "required_app_table='{req}' missing from schemas [{}]",
+                    config.schemas.join(", ")
+                ),
+                diagnosis_status: "confirmed",
+                diagnosis_summary: format!(
+                    "Qualification requires effective CRUD privileges on `{req}`, but no matching table exists in the audited schemas."
+                ),
+                provenance: vec![
+                    format!("pg-catalog:pg_class:{db}"),
+                    format!("config:required_app_tables:{req}"),
+                ],
+                action_kind: "investigate",
+                action_summary: format!(
+                    "Create table `{req}` in a forward migration or fix the table/schema name in `--required-app-tables` / `--schemas`."
                 ),
             });
         }

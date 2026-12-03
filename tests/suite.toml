@@ -7609,4 +7609,10 @@ platforms = ["x86_64-linux", "aarch64-linux"]
 depends_on = ["prerequisite.disposable-postgres"]
 deadline_seconds = 600
 resources = { cpu = 2, memory_mib = 1024, disk_mib = 1024, exclusive = [] }
-selectors = ["qualify_all_five_checks_pass_on_clean_migrations"]
+selectors = [
+  "qualify_all_five_checks_pass_on_clean_migrations",
+  "qualify_catches_upgrade_only_failure_on_seeded_rows_while_blocking_parity_and_running_privileges",
+  "qualify_catches_catalog_privilege_rls_and_security_definer_violations_in_one_pass",
+  "qualify_catches_fresh_vs_upgrade_schema_parity_drift",
+  "qualify_rejects_unversioned_migration_filename_and_missing_required_app_table",
+]
