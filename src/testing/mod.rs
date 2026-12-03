@@ -8,5 +8,6 @@ pub mod executor;
 pub mod host;
 pub mod original_contract;
 pub mod protocol;
+pub mod qualify;
 pub mod runner;
 pub mod supervisor;

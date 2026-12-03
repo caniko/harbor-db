@@ -6,15 +6,19 @@
     resultMessage ? "${name} eval assertions passed",
     nativeBuildInputs ? [],
   }: let
+    failedAssertions = builtins.filter (assertion: !assertion.assertion) assertions;
+    failureReport =
+      builtins.concatStringsSep "\n"
+      (builtins.map (a: "  - ${a.name}: ${a.message}") failedAssertions);
     checkedAssertions =
-      builtins.map
-      (assertion:
-        if assertion.assertion
-        then {
+      if failedAssertions == []
+      then
+        builtins.map
+        (assertion: {
           inherit (assertion) name message;
-        }
-        else throw "${name}: ${assertion.name}: ${assertion.message}")
-      assertions;
+        })
+        assertions
+      else throw "${name}: ${toString (builtins.length failedAssertions)} eval assertion(s) failed:\n${failureReport}";
   in
     pkgs.runCommand name {
       assertionsJson = builtins.toJSON checkedAssertions;

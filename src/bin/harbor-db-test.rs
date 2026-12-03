@@ -3,7 +3,9 @@ use harbor_db::testing::{
     baseline::Baseline,
     candidate,
     catalog::{Profile, Suite},
-    executor, runner,
+    executor,
+    qualify::{QualifyConfig, qualify_postgres},
+    runner,
     supervisor::{self, Verdict},
 };
 use std::{
@@ -106,6 +108,38 @@ enum Action {
     Execute {
         #[arg(long)]
         spec: PathBuf,
+    },
+    /// Run single-pass PostgreSQL qualification (baseline audit, fresh install,
+    /// seeded upgrade rehearsal, schema parity diff, and effective privilege audit).
+    Qualify {
+        #[arg(long)]
+        migrations_dir: PathBuf,
+        #[arg(long)]
+        baseline: Option<PathBuf>,
+        #[arg(long)]
+        baseline_migrations_dir: Option<PathBuf>,
+        #[arg(long)]
+        bootstrap_sql: Option<PathBuf>,
+        #[arg(long)]
+        seed_sql: Option<PathBuf>,
+        #[arg(long)]
+        post_upgrade_verify_sql: Option<PathBuf>,
+        #[arg(long)]
+        pg_bin_dir: Option<PathBuf>,
+        #[arg(long = "extension")]
+        extensions: Vec<String>,
+        #[arg(long, default_value = "app_owner")]
+        owner_role: String,
+        #[arg(long, default_value = "app_runtime")]
+        app_role: String,
+        #[arg(long = "schema")]
+        schemas: Vec<String>,
+        #[arg(long = "forbid-public-table")]
+        forbid_public_tables: Vec<String>,
+        #[arg(long)]
+        receipt_out: Option<PathBuf>,
+        #[arg(long)]
+        findings_out: Option<PathBuf>,
     },
 }
 fn profile(value: &str) -> Profile {
@@ -261,6 +295,49 @@ fn run() -> supervisor::Result<ExitCode> {
             return Ok(accepted(verification.verdict));
         }
         Action::Execute { spec } => executor::execute(&executor::load(&spec)?)?,
+        Action::Qualify {
+            migrations_dir,
+            baseline,
+            baseline_migrations_dir,
+            bootstrap_sql,
+            seed_sql,
+            post_upgrade_verify_sql,
+            pg_bin_dir,
+            extensions,
+            owner_role,
+            app_role,
+            schemas,
+            forbid_public_tables,
+            receipt_out,
+            findings_out,
+        } => {
+            let report = qualify_postgres(&QualifyConfig {
+                pg_bin_dir,
+                migrations_dir,
+                baseline_path: baseline,
+                baseline_migrations_dir,
+                bootstrap_sql_path: bootstrap_sql,
+                seed_sql_path: seed_sql,
+                post_upgrade_verify_sql_path: post_upgrade_verify_sql,
+                extensions,
+                owner_role,
+                app_role,
+                schemas: if schemas.is_empty() {
+                    vec!["public".to_owned()]
+                } else {
+                    schemas
+                },
+                required_app_tables: Vec::new(),
+                require_crud_on_all_tables: true,
+                forbid_public_tables,
+                receipt_out,
+                findings_out,
+            })?;
+            print(&report)?;
+            if !report.passed {
+                return Ok(ExitCode::from(1));
+            }
+        }
     }
     Ok(ExitCode::SUCCESS)
 }
