@@ -655,6 +655,15 @@ in
         message = "Identity state must be mounted before startup.";
       }
       {
+        name = "recovery-evidence-disjoint-from-upgrade-old-data-dir";
+        assertion =
+          lib.any (a: !a.assertion && lib.hasInfix "PostgreSQL storage" a.message)
+          (eval.extendModules {
+            modules = [{services.harbor-db.postgresql.recovery.backupRoot = lib.mkForce "/srv/postgres/17/backups";}];
+          }).config.assertions;
+        message = "PostgreSQL recovery evidence must stay outside upgrade.oldDataDir as well as the target cluster.";
+      }
+      {
         name = "durable-commit-settings";
         assertion =
           eval.config.services.postgresql.settings.fsync

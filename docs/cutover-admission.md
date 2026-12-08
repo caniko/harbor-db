@@ -41,6 +41,18 @@ once `identity.json` exists every phase verifies it. After the one-shot request 
 cutover checks retain `/run/postgresql` and use the effective
 `services.postgresql.settings.port`, including non-default service ports.
 
+While a staged major upgrade (`services.harbor-db.postgresql.upgrade`) is declared
+on an already-adopted cluster and `identity.json` still names the source cluster,
+routine candidate admission (`preflight`, `activate`, and `inspect-backup`)
+verifies the upgrade contract, requires the destination, staging, and source-copy
+paths to remain uninitialized, and evaluates authority, live inspection,
+compatibility, backup health, and corpus queries against the adopted source
+cluster. `upgrade` cannot be combined with `switchAdoption`, and `upgrade.oldDataDir`
+is included in global custody namespace disjointness. Unfinished upgrade journals
+(`upgrade.json`), `startup`, `certify`, and normal PostgreSQL service startup
+remain strictly bound to the target cluster. Once `harbor-db-postgres upgrade`
+publishes the upgraded `identity.json`, every phase verifies the upgraded target.
+
 ## Historical filesystem state
 
 Declare each authoritative corpus as a filesystem resource. Every authority state

@@ -6965,6 +6965,7 @@ selectors = [
   "source_local_primary_snapshot_requires_fence_before_evidence_mutation",
   "source_local_cutover_hashes_selected_snapshot_with_absent_or_unrelated_legacy_carrier",
   "pending_switch_adoption_defers_only_the_identity_record_in_both_engines",
+  "pending_major_upgrade_admits_source_until_published_in_both_engines",
   "source_local_transition_binds_selected_snapshot_and_rejects_changed_resume",
 ]
 

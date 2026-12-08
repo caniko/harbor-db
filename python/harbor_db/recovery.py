@@ -633,8 +633,18 @@ def certify(config, data_dir, socket_dir, port, *, now=None, hostname=None):
     return result
 
 
+def _routine_target(config):
+    from . import postgres
+
+    source = postgres.pending_upgrade_source(config)
+    if source is not None:
+        policy(config)
+        return source
+    return config
+
+
 def check(config, *, now=None):
-    with admission(config, now=now) as result:
+    with admission(_routine_target(config), now=now) as result:
         return result
 
 
@@ -682,7 +692,7 @@ def admission(config, *, now=None, verify_contents=True, socket_dir=None, port=5
 
 def preflight(config, *, now=None):
     """Early rejection only; never substitutes for byte-verified recovery admission."""
-    with admission(config, now=now, verify_contents=False) as result:
+    with admission(_routine_target(config), now=now, verify_contents=False) as result:
         return result
 
 

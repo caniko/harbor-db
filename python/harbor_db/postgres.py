@@ -344,7 +344,11 @@ def upgrade_contract(config):
         argv = settings.get(key, [])
         if not isinstance(argv, list) or any(not isinstance(arg, str) for arg in argv):
             raise LifecycleError("upgrade command arguments must be strings")
-        if key == "validate_command" and not argv:
+        if (
+            key == "validate_command"
+            and not argv
+            and settings.get("validate_records") is not True
+        ):
             raise LifecycleError("upgrade requires a consumer validation command")
         if argv:
             if settings.get("immutable_tools") is True:
@@ -382,25 +386,20 @@ def validate_operator_upgrade_policy(config):
     )
 
 
-def upgrade(config, *, retry_incomplete=False):
-    """Upgrade offline by copy, preserving all interrupted output for diagnosis.
-
-    Publication is ordered: validated staging -> ready journal -> rename and
-    directory fsync -> identity fsync -> journal removal and directory fsync.
-    Any crash before journal removal blocks startup, including an old generation.
-    """
+def _upgrade_source_and_paths(config):
     validate_config(config)
-    settings = config["upgrade"]
-    source = dict(
-        config,
-        data_dir=settings["data_dir"],
-        major=str(settings["major"]),
-        package=settings["package"],
-    )
+    settings = config.get("upgrade")
+    if not isinstance(settings, dict):
+        raise LifecycleError("upgrade policy must be an object")
+    source = {k: v for k, v in config.items() if k != "upgrade"}
+    for key in ("data_dir", "major", "package"):
+        if key not in settings:
+            raise LifecycleError(f"missing upgrade {key}")
+        source[key] = settings[key]
+    source["major"] = str(source["major"])
     validate_config(source)
     if int(source["major"]) >= int(config["major"]):
         raise LifecycleError("upgrade requires a newer PostgreSQL major")
-    state = Path(config["state_dir"])
     target = Path(config["data_dir"])
     staging = target.with_name(target.name + ".harbor-staging")
     source_copy = target.with_name(target.name + ".harbor-source")
@@ -415,6 +414,52 @@ def upgrade(config, *, retry_incomplete=False):
             raise LifecycleError(
                 "upgrade source, target, staging and source-copy paths must be disjoint"
             )
+    return source, target, staging, source_copy
+
+
+def pending_upgrade_source(config):
+    if config.get("upgrade") is None:
+        return None
+    source, target, staging, source_copy = _upgrade_source_and_paths(config)
+    state = Path(config["state_dir"])
+    reject_upgrade(config)
+    identity_path = state / "identity.json"
+    if not identity_path.exists():
+        raise LifecycleError("cluster is not adopted; explicit adoption is required")
+    with lock(state / "lock", shared=True, create=False):
+        reject_upgrade(config)
+        current = read_json(identity_path)
+        sysid = current.get("system_identifier")
+        if isinstance(sysid, str) and current == identity(config, sysid):
+            return None
+        if not (isinstance(sysid, str) and current == identity(source, sysid)):
+            raise LifecycleError(
+                "registered cluster identity mismatch (including rollback target)"
+            )
+        if target.exists() or target.is_symlink():
+            if target.is_symlink() or not target.is_dir() or any(target.iterdir()):
+                raise LifecycleError(
+                    "unregistered destination exists; explicit inspection required"
+                )
+        for path in (staging, source_copy):
+            if path.exists() or path.is_symlink():
+                raise LifecycleError(
+                    "unregistered destination exists; explicit inspection required"
+                )
+        upgrade_contract(config)
+        return source
+
+
+def upgrade(config, *, retry_incomplete=False):
+    """Upgrade offline by copy, preserving all interrupted output for diagnosis.
+
+    Publication is ordered: validated staging -> ready journal -> rename and
+    directory fsync -> identity fsync -> journal removal and directory fsync.
+    Any crash before journal removal blocks startup, including an old generation.
+    """
+    settings = config["upgrade"]
+    source, target, staging, source_copy = _upgrade_source_and_paths(config)
+    state = Path(config["state_dir"])
     journal_path = state / "upgrade.json"
     # Upgrades always operate on adopted authority, including journal resumes.
     with lock(state / "lock") as lease:

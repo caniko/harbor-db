@@ -603,7 +603,7 @@ in {
           == null
           || (let
             evidence = [cfg.recovery.backupRoot cfg.recovery.snapshotFile cfg.recovery.receiptFile] ++ lib.optional (cfg.recovery.offHostReceiptFile != null) cfg.recovery.offHostReceiptFile;
-            protected = [pg.dataDir cfg.stateDir cfg.writerFence.startupStateDir];
+            protected = [pg.dataDir cfg.stateDir cfg.writerFence.startupStateDir] ++ lib.optional (cfg.upgrade != null) cfg.upgrade.oldDataDir;
           in
             lib.all normalizedPath protected && lib.all (path: lib.all (root: storagePaths.disjoint [path root]) protected) evidence);
         message = "PostgreSQL recovery evidence must remain outside PostgreSQL storage, lifecycle authority and startup-inhibition trees.";

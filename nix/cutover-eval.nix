@@ -411,6 +411,50 @@ in
         config.security.sudo.extraRules;
         message = "operator privilege must grant only the installed immutable read-only contract";
       }
+      {
+        name = "postgres-cutover-upgrade-admission-contract";
+        assertion = let
+          upgradeConfig = {
+            services.postgresql = {
+              enable = true;
+              package = pkgs.postgresql_18;
+              dataDir = "/srv/postgres/18";
+            };
+            services.harbor-db.postgresql = {
+              enable = true;
+              stateDir = "/srv/postgres/authority";
+              recovery = recoveryPolicy;
+              upgrade = {
+                oldPackage = pkgs.postgresql_17;
+                oldDataDir = "/srv/postgres/17";
+                validate.recordChecks = true;
+              };
+            };
+          };
+        in
+          custodyAccepted upgradeConfig
+          && !(custodyAccepted (upgradeConfig
+            // {
+              services.harbor-db.postgresql =
+                upgradeConfig.services.harbor-db.postgresql
+                // {
+                  switchAdoption.systemIdentifier = "12345";
+                };
+            }))
+          && !(custodyAccepted (upgradeConfig
+            // {
+              services.harbor-db.postgresql =
+                upgradeConfig.services.harbor-db.postgresql
+                // {
+                  upgrade =
+                    upgradeConfig.services.harbor-db.postgresql.upgrade
+                    // {
+                      oldDataDir = "/srv/history";
+                    };
+                };
+            }));
+        message = "Cutover admission accepts a staged PostgreSQL upgrade with disjoint storage, rejects combining switchAdoption with upgrade, and enforces disjointness for upgrade.oldDataDir.";
+      }
     ];
     nativeBuildInputs = [pkgs.python3];
     runtimeScript = ''

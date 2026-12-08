@@ -363,12 +363,16 @@ pub fn validate_operator_upgrade_policy(config: &Value) -> Result<()> {
     Ok(())
 }
 
-pub fn upgrade(config: &Value, retry_incomplete: bool) -> Result<()> {
+fn upgrade_source_and_paths(config: &Value) -> Result<(Value, PathBuf, PathBuf, PathBuf)> {
     pg_core::validate_config(config)?;
     let settings = config
         .get("upgrade")
-        .ok_or_else(|| invalid("missing upgrade"))?;
+        .filter(|v| v.is_object())
+        .ok_or_else(|| invalid("upgrade policy must be an object"))?;
     let mut source = config.clone();
+    if let Some(object) = source.as_object_mut() {
+        object.remove("upgrade");
+    }
     for key in ["data_dir", "major", "package"] {
         source[key] = settings
             .get(key)
@@ -386,7 +390,6 @@ pub fn upgrade(config: &Value, retry_incomplete: bool) -> Result<()> {
     {
         return Err(invalid("upgrade requires a newer PostgreSQL major"));
     }
-    let state = path(config, "state_dir")?;
     let target = path(config, "data_dir")?;
     let staging = sibling(&target, ".harbor-staging")?;
     let source_copy = sibling(&target, ".harbor-source")?;
@@ -405,6 +408,77 @@ pub fn upgrade(config: &Value, retry_incomplete: bool) -> Result<()> {
             ));
         }
     }
+    Ok((source, target, staging, source_copy))
+}
+
+/// Resolve the adopted source cluster during a pending offline major upgrade.
+///
+/// Returns `Ok(Some(source))` only when `config` declares a valid staged
+/// upgrade, no upgrade journal exists, `identity.json` still names `source`,
+/// the destination/staging/source-copy paths are uninitialized, and the
+/// upgrade contract validates. Returns `Ok(None)` when no upgrade is declared
+/// or `identity.json` already names the upgraded target cluster.
+pub fn pending_upgrade_source(config: &Value) -> Result<Option<Value>> {
+    if config.get("upgrade").is_none_or(Value::is_null) {
+        return Ok(None);
+    }
+    let (source, target, staging, source_copy) = upgrade_source_and_paths(config)?;
+    let state = path(config, "state_dir")?;
+    pg_core::reject_upgrade(config)?;
+    let identity_path = state.join("identity.json");
+    if !identity_path.exists() {
+        return Err(invalid(
+            "cluster is not adopted; explicit adoption is required",
+        ));
+    }
+    let _lease = durable::lock(&state.join("lock"), true, false)?;
+    pg_core::reject_upgrade(config)?;
+    let current = durable::read_json(&identity_path)?;
+    let sysid = current.get("system_identifier").and_then(Value::as_str);
+    if sysid.is_some_and(|id| pg_core::identity(config, id).is_ok_and(|exp| current == exp)) {
+        return Ok(None);
+    }
+    if !sysid.is_some_and(|id| pg_core::identity(&source, id).is_ok_and(|exp| current == exp)) {
+        return Err(invalid(
+            "registered cluster identity mismatch (including rollback target)",
+        ));
+    }
+    match fs::symlink_metadata(&target) {
+        Ok(info) => {
+            if info.file_type().is_symlink()
+                || !info.is_dir()
+                || fs::read_dir(&target)?.next().is_some()
+            {
+                return Err(invalid(
+                    "unregistered destination exists; explicit inspection required",
+                ));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    for path in [&staging, &source_copy] {
+        match fs::symlink_metadata(path) {
+            Ok(_) => {
+                return Err(invalid(
+                    "unregistered destination exists; explicit inspection required",
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    upgrade_contract(config)?;
+    Ok(Some(source))
+}
+
+pub fn upgrade(config: &Value, retry_incomplete: bool) -> Result<()> {
+    let settings = config
+        .get("upgrade")
+        .ok_or_else(|| invalid("missing upgrade"))?;
+    let (source, target, staging, source_copy) = upgrade_source_and_paths(config)?;
+    let state = path(config, "state_dir")?;
+    let original = path(&source, "data_dir")?;
     let journal_path = state.join("upgrade.json");
     let lease = durable::lock(&state.join("lock"), false, false)?;
     if !journal_path.exists() && state.join("identity.json").exists() {

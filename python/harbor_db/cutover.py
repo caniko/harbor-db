@@ -194,6 +194,12 @@ def namespace_roots(manifest, *, contracts=None):
                     raise ValueError("invalid PostgreSQL startup inhibition policy")
                 validate_path(startup.get("state_dir"))
                 roots.append((Path(startup["state_dir"]), False))
+            upgrade = database.get("upgrade")
+            if upgrade is not None:
+                if not isinstance(upgrade, dict):
+                    raise ValueError("upgrade policy must be an object")
+                validate_path(upgrade.get("data_dir"))
+                roots.append((Path(upgrade["data_dir"]), True))
         else:
             authority = entry["authority"]
             directories = (
@@ -761,6 +767,11 @@ def check_resource(
             }
     else:
         database = read_json(config["config"])
+        has_upgrade = database.get("upgrade") is not None
+        if config.get("switch_adoption_identifier") is not None and has_upgrade:
+            raise ValueError(
+                "cannot combine switch adoption with a staged PostgreSQL upgrade"
+            )
         # Declared first-rollout switch adoption runs after this gate; only the
         # adopted-identity record is deferred to that hook.
         pending = (
@@ -768,15 +779,24 @@ def check_resource(
             and config.get("switch_adoption_identifier") is not None
             and not (Path(database["state_dir"]) / "identity.json").exists()
         )
+        pending_upgrade = (
+            postgres.pending_upgrade_source(database)
+            if phase in ("preflight", "activate") and has_upgrade
+            else None
+        )
+        active = pending_upgrade if pending_upgrade is not None else database
         if pending:
             from . import writer_fence
+
             postgres.validate_config(database)
             writer_fence.startup(database)
         else:
-            postgres.check(database)
+            postgres.check(active)
         if phase == "startup":
             return {}
         settings = recovery.policy(database)
+        if pending_upgrade is not None:
+            recovery.policy(active)
         if (
             pending
             and config["switch_adoption_identifier"] != settings["system_identifier"]
@@ -787,14 +807,14 @@ def check_resource(
         postgres.reject_upgrade(database)
         if phase != "startup":
             postgres.inspect_live(
-                database,
+                active,
                 settings["system_identifier"],
                 config.get("socket_dir", "/run/postgresql"),
                 config.get("port", 5432),
             )
             for check in config.get("compatibility_checks", []):
                 observed = recovery.query(
-                    database,
+                    active,
                     config.get("socket_dir", "/run/postgresql"),
                     config.get("port", 5432),
                     check["database"],
@@ -805,17 +825,17 @@ def check_resource(
                         f"candidate schema/recovery compatibility check failed: {check['database']}"
                     )
         with recovery.admission(
-            database,
+            active,
             now=now,
             verify_contents=phase in ("activate", "certify"),
             socket_dir=config.get("socket_dir", "/run/postgresql"),
             port=config.get("port", 5432),
         ):
-            snapshot_path = recovery.source_snapshot_path(database, settings)
+            snapshot_path = recovery.source_snapshot_path(active, settings)
             if (
                 phase == "certify"
                 and recovery.records(
-                    database,
+                    active,
                     settings,
                     config.get("socket_dir", "/run/postgresql"),
                     config.get("port", 5432),
@@ -831,7 +851,7 @@ def check_resource(
                 for check in checks:
                     paths = json.loads(
                         recovery.query(
-                            database,
+                            active,
                             config.get("socket_dir", "/run/postgresql"),
                             config.get("port", 5432),
                             check["database"],

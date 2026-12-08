@@ -934,6 +934,185 @@ fn pending_switch_adoption_defers_only_the_identity_record_in_both_engines() {
 }
 
 #[test]
+fn pending_major_upgrade_admits_source_until_published_in_both_engines() {
+    let mut f = Fixture::new();
+    f.copied_source();
+    let mut config = f.cutover_resource();
+    let stub = |path: &std::path::Path, body: &str| {
+        fs::write(path, body).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    };
+    stub(&f.p("package/bin/pg_ctl"), "#!/bin/sh\nexit 0\n");
+    fs::create_dir_all(f.p("package19/bin")).unwrap();
+    for name in ["pg_ctl", "initdb", "pg_upgrade", "pg_verifybackup"] {
+        stub(
+            &f.p(&format!("package19/bin/{name}")),
+            "#!/bin/sh\nexit 0\n",
+        );
+    }
+    stub(
+        &f.p("package19/bin/pg_controldata"),
+        "#!/bin/sh\nprintf 'Database system identifier: 67890\\n'\n",
+    );
+    fs::copy(f.p("package/bin/psql"), f.p("package19/bin/psql")).unwrap();
+    let mut upgrade_db = f.config.clone();
+    upgrade_db["major"] = json!("19");
+    upgrade_db["data_dir"] = json!(f.p("data19"));
+    upgrade_db["package"] = json!(f.p("package19"));
+    upgrade_db["upgrade"] = json!({
+        "data_dir": f.p("data"),
+        "major": "18",
+        "package": f.p("package"),
+        "validate_records": true,
+    });
+    let write_db = |db: &Value| durable::write_json(&f.p("database.json"), db).unwrap();
+    write_db(&upgrade_db);
+    config["switch_adoption_identifier"] = Value::Null;
+    let expected = codec::file_digest(&f.snapshot_path()).unwrap();
+    let script = "import json,sys; from harbor_db import cutover\ntry: print(json.dumps(cutover.check_resource(json.loads(sys.argv[1]),phase=sys.argv[2],now=int(sys.argv[3]))))\nexcept Exception as e: print(json.dumps({'error':str(e)}))";
+    let check = |config: &Value, phase: &str| {
+        let native = cutover::check_resource(config, phase, Some(f.now), None)
+            .unwrap_or_else(|error| json!({"error": error.to_string()}));
+        let python = f.python_check(
+            script,
+            vec![config.to_string(), phase.into(), f.now.to_string()],
+        );
+        assert_eq!(python, native, "{phase}: {python}");
+        native
+    };
+    let rejected = |config: &Value, phases: &[&str], reason: &str| {
+        for phase in phases {
+            let error = check(config, phase)["error"]
+                .as_str()
+                .unwrap_or("")
+                .to_owned();
+            assert!(error.contains(reason), "{phase}: {error}");
+        }
+    };
+    let before = unchanged_files(f.root.path());
+    // Pending upgrade: preflight & activate validate the adopted source cluster,
+    // while startup & certify stay strictly bound to the target.
+    for phase in ["preflight", "activate"] {
+        assert_eq!(check(&config, phase)["database_snapshot_sha256"], expected);
+    }
+    rejected(&config, &["startup", "certify"], "identity mismatch");
+    // Routine inspect-backup / preflight also validate the source backup while pending.
+    assert_eq!(
+        recovery::check(&upgrade_db, Some(f.now)).unwrap()["status"],
+        "ready"
+    );
+    assert_eq!(
+        recovery::preflight(&upgrade_db, Some(f.now)).unwrap()["status"],
+        "preflight-ready"
+    );
+    assert_eq!(unchanged_files(f.root.path()), before);
+    // An empty destination directory (e.g. from tmpfiles) is still admitted.
+    fs::create_dir(f.p("data19")).unwrap();
+    for phase in ["preflight", "activate"] {
+        assert_eq!(check(&config, phase)["database_snapshot_sha256"], expected);
+    }
+    // Non-empty destination or leftover staging/source-copy dirs fail closed.
+    fs::write(f.p("data19/PG_VERSION"), "19\n").unwrap();
+    rejected(
+        &config,
+        &["preflight", "activate"],
+        "unregistered destination",
+    );
+    assert!(recovery::check(&upgrade_db, Some(f.now)).is_err());
+    assert!(recovery::preflight(&upgrade_db, Some(f.now)).is_err());
+    fs::remove_dir_all(f.p("data19")).unwrap();
+    for leftover in ["data19.harbor-staging", "data19.harbor-source"] {
+        fs::create_dir(f.p(leftover)).unwrap();
+        rejected(
+            &config,
+            &["preflight", "activate"],
+            "unregistered destination",
+        );
+        fs::remove_dir(f.p(leftover)).unwrap();
+    }
+    // Unfinished upgrade journal blocks all phases and inspect-backup.
+    durable::write_json(&f.p("state/upgrade.json"), &json!({"phase": "building"})).unwrap();
+    rejected(&config, &["preflight", "activate"], "unfinished upgrade");
+    assert!(recovery::check(&upgrade_db, Some(f.now)).is_err());
+    fs::remove_file(f.p("state/upgrade.json")).unwrap();
+    // Same-major or downgrade upgrade declarations are rejected.
+    let mut downgrade = upgrade_db.clone();
+    downgrade["upgrade"]["major"] = json!("19");
+    write_db(&downgrade);
+    rejected(
+        &config,
+        &["preflight", "activate"],
+        "newer PostgreSQL major",
+    );
+    write_db(&upgrade_db);
+    // Combining switchAdoption with a staged upgrade is rejected.
+    config["switch_adoption_identifier"] = json!("12345");
+    rejected(
+        &config,
+        &["preflight", "activate"],
+        "cannot combine switch adoption",
+    );
+    config["switch_adoption_identifier"] = Value::Null;
+    // Manifest namespace validation protects upgrade.data_dir from custody overlap.
+    let overlap_manifest = json!({
+        "version": 1,
+        "enforced": true,
+        "host": "fixture",
+        "resources": {
+            "postgresql": {"user": "postgres", "kind": "postgres", "config": f.p("database.json"), "switch_adoption_identifier": null},
+            "corpus": {
+                "kind": "filesystem",
+                "user": "archive",
+                "runtime_units": ["archive.service"],
+                "custody_file": f.p("corpus-state/custody.json"),
+                "transition_manifest": null,
+                "login_shell": null,
+                "database_resource": null,
+                "max_age_seconds": 3600,
+                "authority": {
+                    "resource": "corpus",
+                    "state_dir": f.p("corpus-state"),
+                    "directories": [f.p("data")],
+                    "binding": {"backend": "files"}
+                }
+            }
+        }
+    });
+    assert!(
+        cutover::validate_manifest(&overlap_manifest, "fixture")
+            .unwrap_err()
+            .to_string()
+            .contains("globally disjoint")
+    );
+    // Unadopted cluster is never admitted by an upgrade declaration.
+    let saved_identity = fs::read(f.p("state/identity.json")).unwrap();
+    fs::remove_file(f.p("state/identity.json")).unwrap();
+    rejected(&config, &["preflight", "activate"], "not adopted");
+    // Mismatched identity (neither source nor target) fails closed.
+    let mut foreign = f.config.clone();
+    foreign["resource"] = json!("replacement");
+    durable::write_json(
+        &f.p("state/identity.json"),
+        &pg_core::identity(&foreign, "12345").unwrap(),
+    )
+    .unwrap();
+    rejected(&config, &["preflight", "activate"], "identity mismatch");
+    // Once published to the upgraded target, admission switches strictly to target.
+    fs::create_dir(f.p("data19")).unwrap();
+    fs::write(f.p("data19/PG_VERSION"), "19\n").unwrap();
+    durable::write_json(
+        &f.p("state/identity.json"),
+        &pg_core::identity(&upgrade_db, "67890").unwrap(),
+    )
+    .unwrap();
+    // startup now succeeds for PG 19 target, while preflight/activate reject
+    // because the live primary still reports the old PG 18 endpoint.
+    assert_eq!(check(&config, "startup"), json!({}));
+    rejected(&config, &["preflight", "activate"], "live endpoint differs");
+    fs::write(f.p("state/identity.json"), saved_identity).unwrap();
+}
+
+#[test]
 fn source_local_transition_binds_selected_snapshot_and_rejects_changed_resume() {
     let mut f = Fixture::new();
     f.copied_source();
