@@ -31,7 +31,9 @@ path = "python/harbor_db/recovery.py"
 # keep 60 s; only an independent executor may skip an unsearchable source path.
 # Admission checks receipts before the backup; an off-host executor's
 # certification replaces the local drill and its receipt.
-sha256 = "9b8e29c57249a7d00fb95b0749415f08e6953247ed898d43ef8ed2cac7edb3f7"
+# Routine check/preflight admit a pending staged major upgrade against its
+# adopted source cluster while identity.json still names the source.
+sha256 = "2ac7316f3695b6dc83d595ddb2cfa2a1b97b23fdda6fa48d34ba505459383dd8"
 
 [[extensions]]
 path = "python/harbor_db/application_transition.py"
@@ -45,7 +47,10 @@ sha256 = "6ca7b6c13d9c4be960b3c5a67291011210aff07fbe7bdc7f4c41474166f229de"
 
 [[extensions]]
 path = "python/harbor_db/cutover.py"
-sha256 = "082b5f06ddcb54e5523a1341167f473ef2d86b6b1231b4923c424a2ada8b579c"
+# Pending staged major upgrades admit preflight/activate against the adopted
+# source cluster, protect upgrade.data_dir in namespace disjointness, and reject
+# combining switchAdoption with upgrade; startup/certify stay bound to target.
+sha256 = "252da49e42ed1f655a43f9fcc1adc0699b93794936e336f44ab919d0593a5668"
 
 [[extensions]]
 path = "python/harbor_db/provision.py"
@@ -85,7 +90,9 @@ sha256 = "e4d5f1f141f3b47a0d386e513978839c9e2201a7c8320ae00e91ec0c18f4de7d"
 
 [[extensions]]
 path = "python/harbor_db/postgres.py"
-sha256 = "3127e868ebca15ce458d2109d506e49e9fd4a9f2122907da96c3f44b50da87c9"
+# Accept validate_records in upgrade_contract and expose pending_upgrade_source
+# for routine candidate admission while identity.json still names the source.
+sha256 = "6d9d081e50965f30309be9ec91ccc4944bcf7bb221722fbdb0d8541aa182ab4f"
 
 [[extensions]]
 path = "tests/test_postgres_lifecycle.py"
