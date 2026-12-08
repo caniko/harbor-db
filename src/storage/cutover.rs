@@ -240,6 +240,14 @@ fn namespace_roots(manifest: &Value, contracts: Option<&Value>) -> Result<Vec<(P
                 validate_path(path)?;
                 roots.push((PathBuf::from(path), false));
             }
+            if let Some(upgrade) = database.get("upgrade").filter(|value| !value.is_null()) {
+                if !upgrade.is_object() {
+                    return Err(invalid("upgrade policy must be an object"));
+                }
+                let path = string(upgrade, "data_dir")?;
+                validate_path(path)?;
+                roots.push((PathBuf::from(path), true));
+            }
         } else {
             let authority = &entry["authority"];
             roots.push((
@@ -550,6 +558,12 @@ pub fn check_resource_until(
         )
     } else {
         let database = durable::read_config_json(Path::new(string(config, "config")?))?;
+        let has_upgrade = database.get("upgrade").is_some_and(|v| !v.is_null());
+        if !config["switch_adoption_identifier"].is_null() && has_upgrade {
+            return Err(invalid(
+                "cannot combine switch adoption with a staged PostgreSQL upgrade",
+            ));
+        }
         // A declared first-rollout switch adoption runs after this gate, so
         // read-only candidate admission defers only the adopted-identity record
         // to that hook. Live/physical identity, writer-fence startup state and
@@ -559,16 +573,29 @@ pub fn check_resource_until(
             && !pg_core::path(&database, "state_dir")?
                 .join("identity.json")
                 .exists();
+        // A declared offline major upgrade is run explicitly after activating
+        // the upgrade generation. While identity.json still names the adopted
+        // source cluster, preflight and activate validate the source cluster
+        // and its backup; startup and certify remain bound to the target.
+        let pending_upgrade = if matches!(phase, "preflight" | "activate") && has_upgrade {
+            postgres::pending_upgrade_source(&database)?
+        } else {
+            None
+        };
+        let active = pending_upgrade.as_ref().unwrap_or(&database);
         if pending {
             pg_core::validate_config(&database)?;
             super::writer_fence::startup(&database)?;
         } else {
-            postgres::check(&database)?;
+            postgres::check(active)?;
         }
         if phase == "startup" {
             return Ok(json!({}));
         }
         let settings = recovery::policy(&database)?;
+        if pending_upgrade.is_some() {
+            recovery::policy(active)?;
+        }
         if pending && config["switch_adoption_identifier"] != settings["system_identifier"] {
             return Err(invalid(
                 "switch adoption and recovery must name the same authoritative cluster",
@@ -586,19 +613,14 @@ pub fn check_resource_until(
             })
             .transpose()?
             .unwrap_or(5432);
-        pg_core::inspect_live(
-            &database,
-            string(settings, "system_identifier")?,
-            socket,
-            port,
-        )?;
+        pg_core::inspect_live(active, string(settings, "system_identifier")?, socket, port)?;
         if let Some(checks) = config.get("compatibility_checks") {
             for check in checks
                 .as_array()
                 .ok_or_else(|| invalid("invalid compatibility checks"))?
             {
                 if recovery::query(
-                    &database,
+                    active,
                     socket,
                     port,
                     string(check, "database")?,
@@ -621,11 +643,11 @@ pub fn check_resource_until(
         let verify = matches!(phase, "activate" | "certify");
         let accepted = if phase == "certify" {
             let accepted =
-                recovery::evidence_admission(&database, Some(now), verify, Some(socket), port)?;
-            recovery::live_check(&database, socket, port, Some(now))?;
+                recovery::evidence_admission(active, Some(now), verify, Some(socket), port)?;
+            recovery::live_check(active, socket, port, Some(now))?;
             accepted
         } else {
-            recovery::backup_admission(&database, Some(now), verify, Some(socket), port)?
+            recovery::backup_admission(active, Some(now), verify, Some(socket), port)?
         };
         let mut requirements = serde_json::Map::new();
         if let Some(checks) = config.get("corpus_checks") {
@@ -639,7 +661,7 @@ pub fn check_resource_until(
                     .ok_or_else(|| invalid("invalid corpus checks"))?
                 {
                     let paths = super::codec::decode_str(&recovery::query_leased(
-                        &database,
+                        active,
                         socket,
                         port,
                         string(check, "database")?,
@@ -657,7 +679,7 @@ pub fn check_resource_until(
         }
         let _held = accepted;
         Ok(
-            json!({"database_snapshot_sha256":digest(&recovery::source_snapshot_path(&database, settings)?)?,"corpus_requirements":requirements}),
+            json!({"database_snapshot_sha256":digest(&recovery::source_snapshot_path(active, settings)?)?,"corpus_requirements":requirements}),
         )
     }
 }

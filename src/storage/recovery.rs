@@ -1284,11 +1284,21 @@ fn admission_with_outer(
         evidence_lease,
     })
 }
+fn routine_target(config: &Value) -> Result<std::borrow::Cow<'_, Value>> {
+    if let Some(source) = super::postgres::pending_upgrade_source(config)? {
+        policy(config)?;
+        Ok(std::borrow::Cow::Owned(source))
+    } else {
+        Ok(std::borrow::Cow::Borrowed(config))
+    }
+}
 pub fn check(config: &Value, now: Option<i64>) -> Result<Value> {
-    Ok(backup_admission(config, now, true, None, 5432)?.result)
+    let target = routine_target(config)?;
+    Ok(backup_admission(target.as_ref(), now, true, None, 5432)?.result)
 }
 pub fn preflight(config: &Value, now: Option<i64>) -> Result<Value> {
-    Ok(backup_admission(config, now, false, None, 5432)?.result)
+    let target = routine_target(config)?;
+    Ok(backup_admission(target.as_ref(), now, false, None, 5432)?.result)
 }
 /// `check` plus the record-certified evidence a transition requires.
 pub fn evidence_check(config: &Value, now: Option<i64>) -> Result<Value> {

@@ -284,6 +284,10 @@ in {
           message = "Harbor-DB cutover admission requires PostgreSQL recovery acceptance (services.harbor-db.postgresql.recovery); without it activation, including first-rollout switch adoption, is always blocked.";
         }
         {
+          assertion = !postgresEnabled || config.services.harbor-db.postgresql.upgrade == null || config.services.harbor-db.postgresql.switchAdoption == null;
+          message = "Harbor-DB cutover admission cannot combine switchAdoption with a staged PostgreSQL upgrade.";
+        }
+        {
           assertion = !config.services.postgresql.enable || postgresEnabled;
           message = "Harbor-DB cutover admission requires adopted PostgreSQL lifecycle enrollment for every enabled primary.";
         }
