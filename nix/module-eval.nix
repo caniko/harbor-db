@@ -263,15 +263,16 @@ in
       }
       {
         name = "raw-migration-credential-name-rejection";
-        assertion = lib.all (name:
-          rejected (evaluate {
-            services.harbor-db.migrations.extra = {
-              enable = true;
-              command = "${rawCommand}";
-              credentials.${name} = secretFile;
-            };
-          }) "credential names")
-        credentialNames;
+        assertion =
+          lib.all (name:
+            rejected (evaluate {
+              services.harbor-db.migrations.extra = {
+                enable = true;
+                command = "${rawCommand}";
+                credentials.${name} = secretFile;
+              };
+            }) "credential names")
+          credentialNames;
         message = "Raw migration credential names must obey the same filename contract.";
       }
       {

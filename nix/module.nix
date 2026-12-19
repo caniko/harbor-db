@@ -787,7 +787,8 @@
     });
 
   projectApplyCommand = name: project:
-    assert cfg.package != null; let
+    assert cfg.package != null;
+    let
       command = lib.escapeShellArgs (map toString [
         "${toString cfg.package}/bin/harbor-db"
         "apply"
@@ -800,7 +801,8 @@
     ''}";
 
   projectCheckCommand = name: project:
-    assert cfg.package != null; let
+    assert cfg.package != null;
+    let
       command = lib.escapeShellArgs (map toString [
         "${toString cfg.package}/bin/harbor-db"
         "check"
@@ -816,7 +818,8 @@
     lib.attrNames (lib.filterAttrs (_: operation: operation.lifecycle == "restore") (enabledOperations project));
 
   projectRestoreCommand = name: project:
-    assert cfg.package != null; let
+    assert cfg.package != null;
+    let
       command = lib.escapeShellArgs (map toString ([
           "${toString cfg.package}/bin/harbor-db"
           "restore"
@@ -1026,10 +1029,11 @@
     runnerSteps =
       [(step "migrate" "migrate" (runnerCommandSpec name "apply" project.runner project.runner.args))]
       ++ checkStep "check" project.runner;
-    maintenanceSteps = lib.concatMap (operation:
-      [(step "maintenance-${operation.name}" "maintenance" (runnerCommandSpec operation.name "apply" operation.value.runner operation.value.runner.args))]
-      ++ checkStep "maintenance-${operation.name}-check" operation.value.runner)
-    (rehearsalMaintenanceOperations project);
+    maintenanceSteps =
+      lib.concatMap (operation:
+        [(step "maintenance-${operation.name}" "maintenance" (runnerCommandSpec operation.name "apply" operation.value.runner operation.value.runner.args))]
+        ++ checkStep "maintenance-${operation.name}-check" operation.value.runner)
+      (rehearsalMaintenanceOperations project);
   in
     runnerSteps ++ maintenanceSteps;
 
@@ -1310,118 +1314,118 @@ in {
 
     (mkIf (enabledProjects != {}) {
       assertions = lib.flatten (lib.mapAttrsToList (name: project: let
-        operations = enabledOperations project;
-        credentialSources = projectCredentialSources project;
-        operationAssertions = lib.flatten (lib.mapAttrsToList (operationName: operation: [
+          operations = enabledOperations project;
+          credentialSources = projectCredentialSources project;
+          operationAssertions = lib.flatten (lib.mapAttrsToList (operationName: operation: [
+              {
+                assertion = operation.runner.command != null || operation.runner.executable != null;
+                message = "services.harbor-db.projects.${name}.operations.${operationName}: set runner.command or runner.executable";
+              }
+              {
+                assertion = operation.runner.command != null || operation.runner.package == null || operation.runner.executable != null;
+                message = "services.harbor-db.projects.${name}.operations.${operationName}: runner.package requires runner.executable when runner.command is unset";
+              }
+              {
+                assertion = lib.all (dependency: builtins.hasAttr dependency operations) operation.dependsOn;
+                message = "services.harbor-db.projects.${name}.operations.${operationName}: dependsOn references an unknown operation";
+              }
+              {
+                assertion = lib.all (credential: builtins.hasAttr credential credentialSources) (operation.runner.credentialArgs ++ lib.attrValues operation.runner.credentialEnvironment);
+                message = "services.harbor-db.projects.${name}.operations.${operationName}: credential references need a matching credentials entry";
+              }
+              {
+                assertion = lib.all safeEnvironmentName (builtins.attrNames operation.runner.credentialEnvironment);
+                message = "services.harbor-db.projects.${name}.operations.${operationName}: credential environment names must be portable ASCII identifiers";
+              }
+            ])
+            operations);
+        in
+          [
             {
-              assertion = operation.runner.command != null || operation.runner.executable != null;
-              message = "services.harbor-db.projects.${name}.operations.${operationName}: set runner.command or runner.executable";
+              assertion = operations != {} || project.postgres.provision.enable || project.backup.enable || project.transition.enable;
+              message = "services.harbor-db.projects.${name}: configure runner or at least one enabled operation";
             }
             {
-              assertion = operation.runner.command != null || operation.runner.package == null || operation.runner.executable != null;
-              message = "services.harbor-db.projects.${name}.operations.${operationName}: runner.package requires runner.executable when runner.command is unset";
+              assertion = cfg.package != null;
+              message = "services.harbor-db.package must be set when a project uses generated plan units";
             }
             {
-              assertion = lib.all (dependency: builtins.hasAttr dependency operations) operation.dependsOn;
-              message = "services.harbor-db.projects.${name}.operations.${operationName}: dependsOn references an unknown operation";
+              assertion = lib.all safeCredentialName (builtins.attrNames credentialSources);
+              message = "services.harbor-db.projects.${name}: credential names must be filename-safe ASCII IDs of 1..255 bytes, excluding '.' and '..'";
             }
             {
-              assertion = lib.all (credential: builtins.hasAttr credential credentialSources) (operation.runner.credentialArgs ++ lib.attrValues operation.runner.credentialEnvironment);
-              message = "services.harbor-db.projects.${name}.operations.${operationName}: credential references need a matching credentials entry";
+              assertion = lib.all safeEnvironmentName (builtins.attrNames project.environment);
+              message = "services.harbor-db.projects.${name}: environment names must be portable ASCII identifiers";
             }
             {
-              assertion = lib.all safeEnvironmentName (builtins.attrNames operation.runner.credentialEnvironment);
-              message = "services.harbor-db.projects.${name}.operations.${operationName}: credential environment names must be portable ASCII identifiers";
+              assertion = !project.postgres.grants.enable || project.postgres.enable;
+              message = "services.harbor-db.projects.${name}: postgres.grants.enable requires postgres.enable";
             }
-          ])
-          operations);
-      in
-        [
-          {
-            assertion = operations != {} || project.postgres.provision.enable || project.backup.enable || project.transition.enable;
-            message = "services.harbor-db.projects.${name}: configure runner or at least one enabled operation";
-          }
-          {
-            assertion = cfg.package != null;
-            message = "services.harbor-db.package must be set when a project uses generated plan units";
-          }
-          {
-            assertion = lib.all safeCredentialName (builtins.attrNames credentialSources);
-            message = "services.harbor-db.projects.${name}: credential names must be filename-safe ASCII IDs of 1..255 bytes, excluding '.' and '..'";
-          }
-          {
-            assertion = lib.all safeEnvironmentName (builtins.attrNames project.environment);
-            message = "services.harbor-db.projects.${name}: environment names must be portable ASCII identifiers";
-          }
-          {
-            assertion = !project.postgres.grants.enable || project.postgres.enable;
-            message = "services.harbor-db.projects.${name}: postgres.grants.enable requires postgres.enable";
-          }
-          {
-            assertion = !project.postgres.grants.enable || project.postgres.databaseUrl != null;
-            message = "services.harbor-db.projects.${name}: postgres.databaseUrl is required when postgres.grants.enable is set";
-          }
-          {
-            assertion = !project.postgres.grants.enable || project.postgres.grants.runtimeRole != null;
-            message = "services.harbor-db.projects.${name}: postgres.grants.runtimeRole is required when postgres.grants.enable is set";
-          }
-          {
-            assertion = !project.postgres.grants.enable || builtins.hasAttr "default" operations;
-            message = "services.harbor-db.projects.${name}: postgres grants require the default migration operation";
-          }
-          {
-            assertion = !project.postgres.grants.enable || project.postgres.grants.tablePrivileges != [];
-            message = "services.harbor-db.projects.${name}: postgres.grants.tablePrivileges must not be empty";
-          }
-          {
-            assertion = !project.postgres.grants.enable || project.postgres.grants.sequencePrivileges != [];
-            message = "services.harbor-db.projects.${name}: postgres.grants.sequencePrivileges must not be empty";
-          }
-          {
-            assertion =
-              !(projectHasChecks project)
-              || lib.all
-              (operation: operation.runner.checkCommand != null || operation.runner.checkArgs != null)
-              (lib.attrValues operations);
-            message = "services.harbor-db.projects.${name}: every enabled operation needs a read-only check when project checks are configured";
-          }
-          {
-            assertion = project.postgres.superuserExtensions == [] || projectDatabase project != null;
-            message = "services.harbor-db.projects.${name}: postgres.superuserExtensions needs postgres.database (or postgres.provision)";
-          }
-          {
-            assertion = project.postgres.superuserExtensions == [] || clusterMismatches project == [];
-            message = "services.harbor-db.projects.${name}.postgres.superuserExtensions: extensions are created in the local cluster (socket directory ${localPostgresSocketDirectory}, port ${localPostgresPort}), but this project targets ${lib.concatStringsSep ", " (clusterMismatches project)}; make the project target the local cluster or set superuserExtensions = []";
-          }
-        ]
-        ++ lib.optionals project.rehearsal.enable [
-          {
-            assertion = runnerConfigured project.runner;
-            message = "services.harbor-db.projects.${name}.rehearsal: set runner.command or runner.executable; its migrate and check steps are what gets rehearsed";
-          }
-          {
-            assertion = rehearsalDatabase project != null && projectDatabase project != null;
-            message = "services.harbor-db.projects.${name}.rehearsal: set postgres.database (or postgres.provision, or rehearsal.source.database) so the rehearsal knows the database";
-          }
-          {
-            assertion = rehearsalOwner project != null && rehearsalUser project != null;
-            message = "services.harbor-db.projects.${name}.rehearsal: set rehearsal.owner and rehearsal.user, or the project user";
-          }
-          {
-            assertion = rehearsalSuperuser project != rehearsalOwner project;
-            message = "services.harbor-db.projects.${name}.rehearsal: rehearsal.superuser must differ from the owner role; set rehearsal.superuser to another name";
-          }
-          {
-            assertion = rehearsalStateDirectory name != project.stateDirectory;
-            message = "services.harbor-db.projects.${name}.rehearsal: the rehearsal unit must not share the project state directory";
-          }
-          {
-            assertion = lib.all (runner: runner.credentialArgs == [] && runner.credentialEnvironment == {}) ([project.runner] ++ map (operation: operation.value.runner) (rehearsalMaintenanceOperations project));
-            message = "services.harbor-db.projects.${name}.rehearsal: rehearsed runners cannot use credentials; the copy must not need production secrets";
-          }
-        ]
-        ++ operationAssertions)
-      enabledProjects);
+            {
+              assertion = !project.postgres.grants.enable || project.postgres.databaseUrl != null;
+              message = "services.harbor-db.projects.${name}: postgres.databaseUrl is required when postgres.grants.enable is set";
+            }
+            {
+              assertion = !project.postgres.grants.enable || project.postgres.grants.runtimeRole != null;
+              message = "services.harbor-db.projects.${name}: postgres.grants.runtimeRole is required when postgres.grants.enable is set";
+            }
+            {
+              assertion = !project.postgres.grants.enable || builtins.hasAttr "default" operations;
+              message = "services.harbor-db.projects.${name}: postgres grants require the default migration operation";
+            }
+            {
+              assertion = !project.postgres.grants.enable || project.postgres.grants.tablePrivileges != [];
+              message = "services.harbor-db.projects.${name}: postgres.grants.tablePrivileges must not be empty";
+            }
+            {
+              assertion = !project.postgres.grants.enable || project.postgres.grants.sequencePrivileges != [];
+              message = "services.harbor-db.projects.${name}: postgres.grants.sequencePrivileges must not be empty";
+            }
+            {
+              assertion =
+                !(projectHasChecks project)
+                || lib.all
+                (operation: operation.runner.checkCommand != null || operation.runner.checkArgs != null)
+                (lib.attrValues operations);
+              message = "services.harbor-db.projects.${name}: every enabled operation needs a read-only check when project checks are configured";
+            }
+            {
+              assertion = project.postgres.superuserExtensions == [] || projectDatabase project != null;
+              message = "services.harbor-db.projects.${name}: postgres.superuserExtensions needs postgres.database (or postgres.provision)";
+            }
+            {
+              assertion = project.postgres.superuserExtensions == [] || clusterMismatches project == [];
+              message = "services.harbor-db.projects.${name}.postgres.superuserExtensions: extensions are created in the local cluster (socket directory ${localPostgresSocketDirectory}, port ${localPostgresPort}), but this project targets ${lib.concatStringsSep ", " (clusterMismatches project)}; make the project target the local cluster or set superuserExtensions = []";
+            }
+          ]
+          ++ lib.optionals project.rehearsal.enable [
+            {
+              assertion = runnerConfigured project.runner;
+              message = "services.harbor-db.projects.${name}.rehearsal: set runner.command or runner.executable; its migrate and check steps are what gets rehearsed";
+            }
+            {
+              assertion = rehearsalDatabase project != null && projectDatabase project != null;
+              message = "services.harbor-db.projects.${name}.rehearsal: set postgres.database (or postgres.provision, or rehearsal.source.database) so the rehearsal knows the database";
+            }
+            {
+              assertion = rehearsalOwner project != null && rehearsalUser project != null;
+              message = "services.harbor-db.projects.${name}.rehearsal: set rehearsal.owner and rehearsal.user, or the project user";
+            }
+            {
+              assertion = rehearsalSuperuser project != rehearsalOwner project;
+              message = "services.harbor-db.projects.${name}.rehearsal: rehearsal.superuser must differ from the owner role; set rehearsal.superuser to another name";
+            }
+            {
+              assertion = rehearsalStateDirectory name != project.stateDirectory;
+              message = "services.harbor-db.projects.${name}.rehearsal: the rehearsal unit must not share the project state directory";
+            }
+            {
+              assertion = lib.all (runner: runner.credentialArgs == [] && runner.credentialEnvironment == {}) ([project.runner] ++ map (operation: operation.value.runner) (rehearsalMaintenanceOperations project));
+              message = "services.harbor-db.projects.${name}.rehearsal: rehearsed runners cannot use credentials; the copy must not need production secrets";
+            }
+          ]
+          ++ operationAssertions)
+        enabledProjects);
 
       services.harbor-db.migrations = lib.mapAttrs projectToMigration (lib.filterAttrs (_: project: enabledOperations project != {}) enabledProjects);
 
@@ -1449,17 +1453,17 @@ in {
         mkMerge
         [
           (lib.mapAttrs' (name: migration:
-            lib.nameValuePair "harbor-db-${name}" (migrationService name migration))
-          enabledMigrations)
+              lib.nameValuePair "harbor-db-${name}" (migrationService name migration))
+            enabledMigrations)
           (lib.mapAttrs' (name: migration:
-            lib.nameValuePair "harbor-db-${name}-check" (checkService name migration))
-          enabledMigrations)
+              lib.nameValuePair "harbor-db-${name}-check" (checkService name migration))
+            enabledMigrations)
           (lib.mapAttrs' (name: migration:
-            lib.nameValuePair "harbor-db-${name}-restore" (restoreService name migration))
-          (lib.filterAttrs (_: migration: migration.restoreCommand != null) enabledMigrations))
+              lib.nameValuePair "harbor-db-${name}-restore" (restoreService name migration))
+            (lib.filterAttrs (_: migration: migration.restoreCommand != null) enabledMigrations))
           (lib.mapAttrs' (name: migration:
-            lib.nameValuePair "harbor-db-${name}-activate" (runtimeActivationService name migration))
-          enabledMigrations)
+              lib.nameValuePair "harbor-db-${name}-activate" (runtimeActivationService name migration))
+            enabledMigrations)
         ];
     })
   ];

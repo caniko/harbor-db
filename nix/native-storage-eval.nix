@@ -251,18 +251,19 @@ in
       {
         name = "transition-worker-entrypoints-require-immutable-store-files";
         message = "Every transition worker command rejects mutable entrypoints and runtime store aliases.";
-        assertion = pkgs.lib.all (stage:
-          transitionCommandsAccepted transitionCommands
-          && pkgs.lib.all (path:
-            !transitionCommandsAccepted (transitionCommands
-              // {
-                ${stage} = {
-                  user = "fixture";
-                  argv = [path];
-                };
-              }))
-          ["/var/lib/fixture/adapter" "/run/store-alias" "${pkgs.coreutils}/bin/../bin/true"])
-        ["import" "verify-target" "verify-source" "health"];
+        assertion =
+          pkgs.lib.all (stage:
+            transitionCommandsAccepted transitionCommands
+            && pkgs.lib.all (path:
+              !transitionCommandsAccepted (transitionCommands
+                // {
+                  ${stage} = {
+                    user = "fixture";
+                    argv = [path];
+                  };
+                }))
+            ["/var/lib/fixture/adapter" "/run/store-alias" "${pkgs.coreutils}/bin/../bin/true"])
+          ["import" "verify-target" "verify-source" "health"];
       }
       {
         name = "protected-backup-commands-require-immutable-store-files";
@@ -280,17 +281,18 @@ in
       {
         name = "backup-coordinator-retains-unbounded-publication-and-retention";
         message = "The service must not kill valid coordinator copy/prune work after bounded adapter stages; each stage still carries its configured deadline.";
-        assertion = pkgs.lib.all (seconds: let
-          selected = evaluate [module {services.harbor-db.projects.fixture.backup.timeoutSeconds = pkgs.lib.mkForce seconds;}];
-          service = selected.config.systemd.services.harbor-db-fixture-backup.serviceConfig;
-          manifest = builtins.fromJSON (builtins.unsafeDiscardStringContext selected.config.environment.etc."harbor-db/fixture-backup.json".source.text);
-        in
-          service.TimeoutStartSec
-          == "infinity"
-          && manifest.timeout_seconds == seconds
-          && service.ExecStartPost == service.ExecStartPre
-          && pkgs.lib.hasInfix "prune --keep" service.ExecStartPre)
-        [1 3600 86400];
+        assertion =
+          pkgs.lib.all (seconds: let
+            selected = evaluate [module {services.harbor-db.projects.fixture.backup.timeoutSeconds = pkgs.lib.mkForce seconds;}];
+            service = selected.config.systemd.services.harbor-db-fixture-backup.serviceConfig;
+            manifest = builtins.fromJSON (builtins.unsafeDiscardStringContext selected.config.environment.etc."harbor-db/fixture-backup.json".source.text);
+          in
+            service.TimeoutStartSec
+            == "infinity"
+            && manifest.timeout_seconds == seconds
+            && service.ExecStartPost == service.ExecStartPre
+            && pkgs.lib.hasInfix "prune --keep" service.ExecStartPre)
+          [1 3600 86400];
       }
       {
         name = "backup-roots-exclude-all-custody-namespaces";

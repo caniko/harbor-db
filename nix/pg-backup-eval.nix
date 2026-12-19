@@ -924,7 +924,7 @@ in
         in
           !failing "requires receiveWal.enable" [meta]
           && failing "requires receiveWal.enable" [meta {services.harbor-db.pgBackup.targets.example-host.receiveWal.enable = false;}]
-          && failing "PostgreSQL 15 or newer" [meta {services.harbor-db.pgBackup.targets.example-host.package = pkgs.postgresql_14;}]
+          && failing "PostgreSQL 15 or newer" [meta {services.harbor-db.pgBackup.targets.example-host.package = pkgs.postgresql_15.overrideAttrs {version = "14.0";};}]
           && !failing "PostgreSQL 15 or newer" [meta];
         message = "recoveryMeta needs a receiver and a PostgreSQL 15+ package.";
       }
