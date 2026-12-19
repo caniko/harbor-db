@@ -306,10 +306,10 @@ in {
         ${cfg.package}/bin/harbor-db-cutover check --contract ${manifest} --host ${lib.escapeShellArg config.networking.hostName} --phase activate --candidate "$1" || exit $?
       '';
       systemd.services = lib.mkMerge (lib.mapAttrsToList (_: entry:
-        lib.genAttrs (map (lib.removeSuffix ".service") entry.runtime_units) (_: {
-          serviceConfig.ExecStartPre = lib.mkBefore ["+${cfg.package}/bin/harbor-db-cutover check --contract ${manifest} --host ${config.networking.hostName} --phase startup"];
-        }))
-      cfg.resources);
+          lib.genAttrs (map (lib.removeSuffix ".service") entry.runtime_units) (_: {
+            serviceConfig.ExecStartPre = lib.mkBefore ["+${cfg.package}/bin/harbor-db-cutover check --contract ${manifest} --host ${config.networking.hostName} --phase startup"];
+          }))
+        cfg.resources);
       security.sudo.extraRules = lib.optional (cfg.operatorUsers != []) {
         users = cfg.operatorUsers;
         commands = [

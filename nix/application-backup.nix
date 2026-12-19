@@ -159,41 +159,43 @@ in {
       "d ${p.backup.directory} 2750 root ${p.backup.group} -"
       "f ${p.backup.directory}/lock 0640 root ${p.backup.group} -"
     ]) (lib.attrValues projects);
-    systemd.services = lib.mapAttrs' (name: p:
-      lib.nameValuePair "harbor-db-${name}-backup" {
-        # RequiresMountsFor discovers runtime mounts; explicit declared ancestors
-        # also fail closed if a mount is masked and disappears from discovery.
-        requires = p.backup.requires ++ mountUnits p.backup;
-        after = p.backup.requires ++ mountUnits p.backup;
-        unitConfig.RequiresMountsFor = [p.backup.directory];
-        serviceConfig = {
-          Type = "oneshot";
-          User = "root";
-          Group = p.backup.group;
-          UMask = "0077";
-          ExecStartPre = "${package}/bin/harbor-db-application-backup --config ${manifest name p.backup} prune --keep ${toString p.backup.retention.keepSuccessful} --incomplete-age-seconds ${toString p.backup.retention.incompleteAgeSeconds}";
-          ExecStartPost = "${package}/bin/harbor-db-application-backup --config ${manifest name p.backup} prune --keep ${toString p.backup.retention.keepSuccessful} --incomplete-age-seconds ${toString p.backup.retention.incompleteAgeSeconds}";
-          ExecStart = "${package}/bin/harbor-db-application-backup --config ${manifest name p.backup} capture --scheduled";
-          # Adapter deadlines do not bound full-tree publication or either prune.
-          TimeoutStartSec = "infinity";
-          NoNewPrivileges = true;
-          ProtectSystem = "strict";
-          ProtectHome = true;
-          PrivateTmp = true;
-          ReadWritePaths = [p.backup.directory];
-          LoadCredential = lib.mapAttrsToList (key: path: "${key}:${path}") p.backup.credentials;
-        };
-      })
-    projects;
-    systemd.timers = lib.mapAttrs' (name: p:
-      lib.nameValuePair "harbor-db-${name}-backup" {
-        wantedBy = ["timers.target"];
-        timerConfig = {
-          OnCalendar = p.backup.calendar;
-          RandomizedDelaySec = "2min";
-          Persistent = true;
-        };
-      })
-    projects;
+    systemd.services =
+      lib.mapAttrs' (name: p:
+        lib.nameValuePair "harbor-db-${name}-backup" {
+          # RequiresMountsFor discovers runtime mounts; explicit declared ancestors
+          # also fail closed if a mount is masked and disappears from discovery.
+          requires = p.backup.requires ++ mountUnits p.backup;
+          after = p.backup.requires ++ mountUnits p.backup;
+          unitConfig.RequiresMountsFor = [p.backup.directory];
+          serviceConfig = {
+            Type = "oneshot";
+            User = "root";
+            Group = p.backup.group;
+            UMask = "0077";
+            ExecStartPre = "${package}/bin/harbor-db-application-backup --config ${manifest name p.backup} prune --keep ${toString p.backup.retention.keepSuccessful} --incomplete-age-seconds ${toString p.backup.retention.incompleteAgeSeconds}";
+            ExecStartPost = "${package}/bin/harbor-db-application-backup --config ${manifest name p.backup} prune --keep ${toString p.backup.retention.keepSuccessful} --incomplete-age-seconds ${toString p.backup.retention.incompleteAgeSeconds}";
+            ExecStart = "${package}/bin/harbor-db-application-backup --config ${manifest name p.backup} capture --scheduled";
+            # Adapter deadlines do not bound full-tree publication or either prune.
+            TimeoutStartSec = "infinity";
+            NoNewPrivileges = true;
+            ProtectSystem = "strict";
+            ProtectHome = true;
+            PrivateTmp = true;
+            ReadWritePaths = [p.backup.directory];
+            LoadCredential = lib.mapAttrsToList (key: path: "${key}:${path}") p.backup.credentials;
+          };
+        })
+      projects;
+    systemd.timers =
+      lib.mapAttrs' (name: p:
+        lib.nameValuePair "harbor-db-${name}-backup" {
+          wantedBy = ["timers.target"];
+          timerConfig = {
+            OnCalendar = p.backup.calendar;
+            RandomizedDelaySec = "2min";
+            Persistent = true;
+          };
+        })
+      projects;
   };
 }

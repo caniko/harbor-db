@@ -278,10 +278,11 @@ in
       }
       {
         name = "ambiguous-custody-paths-fail-before-directory-creation";
-        assertion = lib.all (path:
-          !custodyAccepted {services.harbor-db.dataDirectories = lib.mkForce [{inherit path;}];}
-          && !custodyAccepted {systemd.tmpfiles.rules = lib.mkForce ["d '${path}' 0750 - - - -"];})
-        ["/srv/./history/cache" "/srv/other/../history/cache" "/srv//history/cache" "/srv/history/cache/"];
+        assertion =
+          lib.all (path:
+            !custodyAccepted {services.harbor-db.dataDirectories = lib.mkForce [{inherit path;}];}
+            && !custodyAccepted {systemd.tmpfiles.rules = lib.mkForce ["d '${path}' 0750 - - - -"];})
+          ["/srv/./history/cache" "/srv/other/../history/cache" "/srv//history/cache" "/srv/history/cache/"];
         message = "non-normalized directory paths must not bypass historical custody protection";
       }
       {
@@ -314,9 +315,10 @@ in
       }
       {
         name = "custody-roots-require-normalized-absolute-paths";
-        assertion = lib.all (path:
-          !custodyAccepted {services.harbor-db.cutover.resources.history.authority.directories = lib.mkForce [path];})
-        ["/srv/./history" "/srv/other/../history" "/srv//history" "/srv/history/"];
+        assertion =
+          lib.all (path:
+            !custodyAccepted {services.harbor-db.cutover.resources.history.authority.directories = lib.mkForce [path];})
+          ["/srv/./history" "/srv/other/../history" "/srv//history" "/srv/history/"];
         message = "ambiguous authority roots must fail admission rather than weakening descendant matching";
       }
       {
@@ -368,10 +370,11 @@ in
       }
       {
         name = "startup-and-reload-command-phases-retain-resource-lease";
-        assertion = lib.all (phase:
-          lib.all (command: lib.hasInfix "harbor-db-cutover serve" command || lib.hasInfix "--phase startup" command)
-          (lib.toList config.systemd.services.archive.serviceConfig.${phase}))
-        commandPhases;
+        assertion =
+          lib.all (phase:
+            lib.all (command: lib.hasInfix "harbor-db-cutover serve" command || lib.hasInfix "--phase startup" command)
+            (lib.toList config.systemd.services.archive.serviceConfig.${phase}))
+          commandPhases;
         message = "conditions, reloads and every startup command must retain the writer authority lease";
       }
       {
@@ -403,12 +406,13 @@ in
       }
       {
         name = "read-only-sudo-is-exact-argv";
-        assertion = lib.any (rule:
-          lib.any (command:
-            lib.hasSuffix "check --contract /etc/harbor-db/cutover.json --host fixture --phase preflight" command.command
-            && !(lib.hasInfix "*" command.command))
-          rule.commands)
-        config.security.sudo.extraRules;
+        assertion =
+          lib.any (rule:
+            lib.any (command:
+              lib.hasSuffix "check --contract /etc/harbor-db/cutover.json --host fixture --phase preflight" command.command
+              && !(lib.hasInfix "*" command.command))
+            rule.commands)
+          config.security.sudo.extraRules;
         message = "operator privilege must grant only the installed immutable read-only contract";
       }
       {

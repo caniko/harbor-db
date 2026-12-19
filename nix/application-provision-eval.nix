@@ -123,16 +123,17 @@ in
       }
       {
         name = "provision-only-name-rejection";
-        assertion = pkgs.lib.all (name: let
-          e = evaluate {
-            services.harbor-db.projects.${name} = {
-              enable = true;
-              postgres.provision = provision;
+        assertion =
+          pkgs.lib.all (name: let
+            e = evaluate {
+              services.harbor-db.projects.${name} = {
+                enable = true;
+                postgres.provision = provision;
+              };
             };
-          };
-        in
-          rejected e "provision project name")
-        names;
+          in
+            rejected e "provision project name")
+          names;
         message = "Provision-only unsafe project names must reject even without generated migration units.";
       }
       {
